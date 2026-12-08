@@ -1578,6 +1578,9 @@ export default definePluginEntry({
         });
         const handleRouteCommand = async (ctx) => {
             const rawArgs = ctx.args?.trim() ?? "";
+            // Native registered commands bypass before_dispatch. Record receipt here
+            // as well, at the handler boundary, rather than inferring it from a reply.
+            await debugLog(routeCommandLogLine(ctx.channelId ?? ctx.channel, ctx.sessionKey, `/route${rawArgs ? ` ${rawArgs}` : ""}`));
             const loweredArgs = rawArgs.toLowerCase();
             const tokens = loweredArgs.split(/\s+/).filter(Boolean);
             const firstToken = tokens[0] ?? "";
@@ -1598,6 +1601,7 @@ export default definePluginEntry({
                 return { text: (suppressed ? '⛔ Feedback cards disabled for this session.' : '✅ Feedback cards enabled for this session.') + ` Current: ${currentState}.` };
             }
             if (!firstToken || firstToken === "help" || firstToken === "?") {
+                await debugLog(routeReplyLogLine(ctx.channelId ?? ctx.channel, ctx.sessionKey, "help", currentMode));
                 return { text: buildRouteHelpText(currentMode), interactive: buildRouteInteractiveReply(currentMode, "this conversation", modeResolution.freeFilter).interactive };
             }
             if (firstToken === "status") {
