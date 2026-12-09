@@ -651,6 +651,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                     match = None
                 if match is not None and match.task_type != classifier.task_type:
                     correction = match.explain(classifier.task_type, classifier_source)
+                    correction["from_confidence"] = classifier.confidence
                     classifier.task_type = match.task_type
                     classifier.subtype = None
                     classifier.confidence = max(classifier.confidence, correction_memory.CONFIDENCE)

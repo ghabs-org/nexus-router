@@ -560,7 +560,7 @@ async function sendTelegramFeedbackCard(api, targetSenderId, decision, sourceTag
     const model = String(decision.selected_model || "unknown");
     const classifierSource = String(decision.classifier_source || "").toLowerCase();
     const confidence = classifierSource === "memory"
-        ? "your corrections"
+        ? "based on your feedback"
         : (classifierSource === "fallback" || classifierSource === "heuristic")
             ? "fallback"
             : (Number.isFinite(decision.confidence) ? decision.confidence.toFixed(2) : "?");
@@ -570,7 +570,7 @@ async function sendTelegramFeedbackCard(api, targetSenderId, decision, sourceTag
     const excludedSummary = summarizeExcludedModels(decision.excluded_models, 2);
     const lines = shadowMode
         ? [
-            `🧭 shadow ${task} · proposed ${model} · conf ${confidence}`,
+            `🧭 shadow ${task} · proposed ${model} · ${classifierSource === "memory" ? "" : "conf "}${confidence}`,
             `Actual reply model: ${actualModel || "unknown"}`,
             ...(pinnedModel ? [pinnedModelNote(pinnedModel)] : []),
             ...(excludedSummary !== "none" ? [`Excluded: ${excludedSummary}`] : []),
@@ -583,6 +583,14 @@ async function sendTelegramFeedbackCard(api, targetSenderId, decision, sourceTag
             `Source: ${sourceTag}`,
             `Feedback?`,
         ];
+    const correction = classifierSource === "memory" ? decision.explain?.classifier?.correction_memory : undefined;
+    const originalTask = correction?.from_task;
+    const originalConfidence = correction?.from_confidence;
+    if (typeof originalTask === "string" && originalTask.trim()) {
+        const pct = Number.isFinite(originalConfidence) && originalConfidence >= 0 && originalConfidence <= 1
+            ? ` (${(100 * originalConfidence).toFixed(1)}%)` : "";
+        lines.splice(1, 0, `Classifier originally suggested: ${originalTask}${pct}`);
+    }
     const text = lines.join("\n");
     try {
         const telegram = api?.runtime?.telegram;
@@ -610,6 +618,8 @@ async function sendTelegramFeedbackCard(api, targetSenderId, decision, sourceTag
             selected_model: model,
             confidence: Number.isFinite(decision.confidence) ? decision.confidence : undefined,
             classifier_source: decision.classifier_source,
+            original_task: originalTask,
+            original_confidence: originalConfidence,
             excluded_models: decision.excluded_models,
             provenance_mode: shadowMode ? "shadow" : "route",
             shadow_mode: shadowMode,
@@ -1633,6 +1643,7 @@ export default definePluginEntry({
                     fallbacks: last.fallbacks,
                     score: last.score,
                     reason: last.reason,
+                    explain: last.explain,
                     classifier_source: last.classifierSource,
                     reply_context_used: last.replyContextUsed,
                 };
@@ -2037,6 +2048,7 @@ export default definePluginEntry({
                         promptLen: routingText.length,
                         promptText: routingText,
                         replyContextUsed: shadowDecision.reply_context_used ?? Boolean(conversationContext.trim()),
+                        explain: shadowDecision.explain,
                         classifierSource: (shadowDecision.classifier_source ?? (shouldUseLlmClassifier ? "llm" : "heuristic")),
                         costProfile: firstPassCostProfile,
                         taskType: shadowDecision.task_type,
@@ -2146,6 +2158,7 @@ export default definePluginEntry({
                                     excluded_models: lastDecision.excludedModels,
                                     score: lastDecision.score,
                                     reason: lastDecision.reason,
+                                    explain: lastDecision.explain,
                                     classifier_source: lastDecision.classifierSource,
                                     reply_context_used: lastDecision.replyContextUsed,
                                 };
@@ -2255,6 +2268,7 @@ export default definePluginEntry({
                 promptLen: routingText.length,
                 promptText: routingText,
                 replyContextUsed: decision.reply_context_used ?? Boolean(conversationContext.trim()),
+                explain: decision.explain,
                 classifierSource: (decision.classifier_source ?? (shouldUseLlmClassifier ? "llm" : "heuristic")),
                 costProfile: finalCostProfile,
                 taskType: decision.task_type,
@@ -2393,6 +2407,7 @@ export default definePluginEntry({
                             fallbacks: decision.fallbacks,
                             score: decision.score,
                             reason: decision.reason,
+                            explain: decision.explain,
                             classifier_source: decision.classifierSource,
                             reply_context_used: decision.replyContextUsed,
                         }, decision.sourceTag, { shadowMode: true, actualModel: pending.feedbackOnly ? actualRef : outcomeModel, messagePreview: decision.promptText, sessionKey: pending.sessionKey ?? ctx.sessionKey, pinnedModel: pending.pinnedModel });

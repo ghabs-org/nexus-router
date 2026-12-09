@@ -104,6 +104,7 @@ def test_route_applies_feedback_at_once_and_records_why(http, router):
     # Above the confidence gate, which would otherwise route it as general_chat again.
     assert after["confidence"] >= correction_memory.CONFIDENCE
     memory = after["explain"]["classifier"]["correction_memory"]
+    assert memory["from_confidence"] == 0.4
     assert memory["from_task"] == "general_chat" and memory["from_source"] == "heuristic"
     assert "correction_memory" in after["explain"]["rules_triggered"]
     assert any(r.startswith("correction memory: general_chat -> code_review") for r in after["reason"])
