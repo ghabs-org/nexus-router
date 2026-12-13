@@ -8,6 +8,7 @@
 include_unmarked_models:
   - openai/gpt-6.2-sol
   - openai/gpt-6.2-astra
+  - openai/gpt-6.3-astra
 
 overrides:
   openai-codex/gpt-5.5:
