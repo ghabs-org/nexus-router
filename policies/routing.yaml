@@ -62,8 +62,10 @@ routing:
         priority: 2
       - model: openai/gpt-6.1-sol
         priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
+      - model: google-antigravity/gemini-4-neon-high
         priority: 4
+      - model: nvidia/nemotron-3-ultra-550b-a55b
+        priority: 5
 
   code_review:
     description: "Code review, diff analysis, PR audit, quality feedback"
@@ -74,8 +76,10 @@ routing:
         priority: 2
       - model: openai/gpt-6.1-sol
         priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
+      - model: google-antigravity/gemini-4-neon-high
         priority: 4
+      - model: nvidia/nemotron-3-ultra-550b-a55b
+        priority: 5
 
   reasoning:
     description: "Planning, strategy, comparison, decision-making, architecture"
@@ -86,8 +90,10 @@ routing:
         priority: 2
       - model: openai/gpt-6.1-sol
         priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
+      - model: google-antigravity/gemini-4-neon-high
         priority: 4
+      - model: nvidia/nemotron-3-ultra-550b-a55b
+        priority: 5
 
   summarization:
     description: "Summarize, extract, distill, TL;DR, synthesis of large content"
@@ -98,8 +104,10 @@ routing:
         priority: 2
       - model: openai/gpt-6-luna
         priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
+      - model: google-antigravity/gemini-4-carbon-medium
         priority: 4
+      - model: nvidia/nemotron-3-ultra-550b-a55b
+        priority: 5
 
   fast_utility:
     description: "Quick lookups, simple rewrites, short answers, minor edits"
@@ -110,6 +118,8 @@ routing:
         priority: 2
       - model: nvidia/google/gemma-4-31b-it
         priority: 3
+      - model: google-antigravity/gemini-4-carbon-low
+        priority: 4
 
   long_context:
     description: "Large documents, many files, long transcripts, multi-section analysis"
@@ -121,8 +131,10 @@ routing:
         priority: 2
       - model: openai/gpt-6-astra
         priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
+      - model: google-antigravity/gemini-4-neon-high
         priority: 4
+      - model: nvidia/nemotron-3-ultra-550b-a55b
+        priority: 5
 
   vision:
     description: "Image understanding, screenshots, diagrams, photos"
@@ -134,8 +146,10 @@ routing:
         priority: 2
       - model: openai/gpt-6.1-sol
         priority: 3
-      - model: nvidia/google/gemma-4-31b-it
+      - model: google-antigravity/gemini-4-neon-high
         priority: 4
+      - model: nvidia/google/gemma-4-31b-it
+        priority: 5
 
   general_chat:
     description: "Conversational, general questions, advice, non-specialized tasks"
@@ -146,8 +160,10 @@ routing:
         priority: 2
       - model: openai/gpt-6-luna
         priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
+      - model: google-antigravity/gemini-4-carbon-medium
         priority: 4
+      - model: nvidia/nemotron-3-ultra-550b-a55b
+        priority: 5
 
   eco:
     description: "Environmentally friendly, efficient, small-footprint models"
