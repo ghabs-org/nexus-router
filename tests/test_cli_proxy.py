@@ -354,3 +354,40 @@ def test_background_call_does_not_wait_for_main_stream(harness):
         upstreams[0].release.set()
         thread.join(3)
     assert outcome[0].status_code == 200
+
+
+def test_model_not_found_falls_back_over_private_socket(harness, monkeypatch, tmp_path):
+    import socketserver
+
+    client, proxy, upstreams = harness
+    upstreams[0].respond = lambda h, body: h.send_error(404)
+    monkeypatch.setenv("TEST_SOCKET_TOKEN", "test-token")
+    path = str(tmp_path / "chat.sock")
+    proxy.providers["fallback"].update(base_url="http://subscription.invalid/v1",
+                                       unix_socket=path, api_key_env="TEST_SOCKET_TOKEN")
+    with socketserver.ThreadingUnixStreamServer(path, Upstream) as backend:
+        backend.requests = []
+        backend.respond = answer
+        threading.Thread(target=backend.serve_forever, daemon=True).start()
+        try:
+            result = client.post("/v1/chat/completions", json=payload())
+            assert result.headers["X-Nexus-Routed-Model"] == "fallback:backup"
+            route, headers, body = backend.requests[0]
+            assert route == "/v1/chat/completions"
+            assert {k.lower(): v for k, v in headers.items()}["authorization"] == "Bearer test-token"
+            assert body["model"] == "backup"
+        finally:
+            backend.shutdown()
+
+
+def test_fallback_only_pin_stays_behind_primary(harness):
+    client, _, upstreams = harness
+    with db._connect() as conn:
+        conn.execute("UPDATE providers SET allow_primary=0 WHERE provider='fallback'")
+    upstreams[0].respond = lambda h, body: h.send_error(404)
+    for _ in range(2):
+        response = client.post("/v1/chat/completions", json=payload())
+        assert response.headers["X-Nexus-Routed-Model"] == "fallback:backup"
+    upstreams[0].respond = answer
+    response = client.post("/v1/chat/completions", json=payload())
+    assert response.headers["X-Nexus-Routed-Model"] == "primary:main"

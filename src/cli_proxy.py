@@ -508,7 +508,7 @@ class CliProxy:
         return {}
 
     def _retry_status(self, status):
-        return status in {401, 403, 429} or status >= 500
+        return status in {401, 403, 404, 429} or status >= 500
 
     def _before_attempt(self, classification, target):
         pass
@@ -532,6 +532,11 @@ class CliProxy:
         pinned = bool(main and pin and pin.category == classification.category)
         if pinned:
             candidates = [pin.target] + [t for t in candidates if t != pin.target]
+        # Protocol preference and session pins must never promote a fallback-only
+        # provider into slot zero, where the primary health gate would skip it.
+        if main and candidates:
+            controls = load_providers(list({t.provider for t in candidates}))
+            candidates.sort(key=lambda t: not controls.get(t.provider, {}).get("allow_primary", 1))
         # Responses server-side continuations cannot move across providers/models.
         continuation = bool(body.get("previous_response_id"))
         if continuation:
@@ -545,7 +550,12 @@ class CliProxy:
         # A request-scoped client keeps async resources on the handler's loop.
         # All fallback attempts reuse its connections; no upstream retries occur
         # after response headers have been committed to the CLI.
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+        mounts = {
+            provider["base_url"].removesuffix("/v1"): httpx.AsyncHTTPTransport(uds=provider["unix_socket"])
+            for provider in self.providers.values() if provider.get("unix_socket")
+        }
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False,
+                                     mounts=mounts) as client:
             for index, target in enumerate(candidates):
                 if not self._healthy(target, fallback=index > 0, category=category):
                     errors.append(f"{target.label}: unhealthy_or_disabled")

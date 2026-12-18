@@ -116,11 +116,18 @@ still come first; client hang-ups (recorded as 499) are left out. Default `stati
 `POST /v1/messages/count_tokens` goes to the first healthy Messages-native target of
 the request's category (the pin first), else 404 so Claude Code estimates locally.
 
-**Subscription backends.** [llm-cli-proxy](../llm-cli-proxy) runs the local
-claude/codex/agy/copilot/opencode logins behind Chat Completions on `:8811`. Add it
-as a keyless provider (`subscription`, commented in `routing.yaml`) and route to
-targets such as `subscription:cc:sonnet`; enable its `providers` row like `local`
-above. Limits: chat only, so Messages turns with images or thinking cannot convert
+**Subscription fallback.** The host [llm-cli-proxy](../llm-cli-proxy) service
+offers Claude Sonnet and Antigravity Gemini 4 Neon Low. Docker mounts the private
+socket directory read-only at `/run/llm-cli-proxy`. The `subscription` upstream
+uses HTTP over that socket. Its .invalid hostname identifies the transport and
+requires no DNS entry. Put the matching `LLM_CLI_PROXY_KEY` in the protected
+`deploy/.env` file before recreating the router. Enable provider
+`subscription` in SQLite with `allow_primary=0` and `allow_fallback=1`.
+Check `/v1/nexus/cli-status` for the provider controls, health and order.
+Both models share provider-level health and rate-limit cooldowns.
+The advisory `/route` scoring registry is separate.
+
+Limits: chat only, so Messages turns with images or thinking cannot convert
 to it (mostly housekeeping/worker and Codex chat); streaming is simulated
 (keepalives, then the whole answer); tools are emulated in the prompt; a usage
 limit hit after its keepalive commit cannot fail over. llm-cli-proxy ignores
