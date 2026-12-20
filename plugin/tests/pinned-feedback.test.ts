@@ -99,50 +99,31 @@ function fixture(t, routeMode?: string, opts: {
 
 const successfulReply = { success: true, messages: [{ role: "assistant", stopReason: "stop" }] };
 
-test("pinned Telegram replies collect shadow feedback after completion without overriding or recording a fallback", async (t) => {
-  const f = fixture(t);
+test("auto overrides a non-default chat model once and leaves retries alone", async (t) => {
+  const f = fixture(t, "auto");
   await f.dispatch();
-  assert.equal(await f.invoke("before_model_resolve", { prompt: "compiled" }), undefined);
-  // Retries may fire model resolution again, without a fresh Telegram message.
+  assert.deepEqual(await f.invoke("before_model_resolve", { prompt: "compiled" }), {
+    providerOverride: "nvidia", modelOverride: "suggested-model",
+  });
   assert.equal(await f.invoke("before_model_resolve", { prompt: "retry" }), undefined);
-  assert.deepEqual(f.calls, []);
-  await f.invoke("llm_output", { sessionId: pinned.sessionId, model: "actual-model", provider: "openai" });
+  await f.invoke("llm_output", { sessionId: pinned.sessionId, model: "suggested-model", provider: "nvidia" });
   await f.invoke("agent_end", successfulReply);
-  await f.invoke("agent_end", successfulReply);
-  assert.deepEqual(f.calls.map(({ path }) => path), ["/route", "/api/v1/router/feedback-card"]);
-  assert.equal(f.calls[0].body.message, "Compare the two approaches.");
-  assert.equal(f.calls[0].body.mode, "shadow");
-  assert.equal(f.calls[0].body.route_mode, "auto");
-  assert.equal(f.calls[1].body.provenance_mode, "shadow");
-  assert.equal(f.calls[1].body.shadow_mode, true);
-  assert.equal(f.calls[1].body.telegram_user_id, "123456");
-  assert.equal(f.calls[1].body.actual_model, "openai/actual-model");
-  // The card names the pin and how to clear it.
-  assert.equal(f.calls[1].body.pinned_model, "openai/pinned-model");
-  assert.match((await f.command("last")).text, /Applied: no\nSkip reason: session model pin/);
+  assert.deepEqual(f.calls.map(({ path }) => path), ["/route", "/api/v1/router/feedback-card", "/outcome"]);
+  assert.equal(f.calls[0].body.mode, "route");
+  assert.equal(f.calls[1].body.provenance_mode, "route");
+  assert.equal(f.calls[2].body.fallback_used, false);
 });
 
-test("pinned probe does not send for compiled-only turns, another sender, or a failed reply", async (t) => {
-  const f = fixture(t);
-  await f.invoke("before_model_resolve", { prompt: "compiled only" });
-  await f.invoke("agent_end", successfulReply);
-  await f.dispatch("123457");
-  await f.invoke("before_model_resolve", { prompt: "mismatched sender" });
-  await f.invoke("agent_end", successfulReply);
-  await f.dispatch();
-  await f.invoke("before_model_resolve", { prompt: "failed reply" });
-  await f.invoke("agent_end", { success: false });
-  assert.deepEqual(f.calls, []);
-});
-
-test("pinned shadow feedback honors session feedback off", async (t) => {
+test("feedback off keeps routing active with a non-default chat model", async (t) => {
   const f = fixture(t);
   try {
     await f.command("feedback off");
     await f.dispatch();
-    assert.equal(await f.invoke("before_model_resolve", { prompt: "compiled" }), undefined);
+    assert.deepEqual(await f.invoke("before_model_resolve", { prompt: "compiled" }), {
+      providerOverride: "nvidia", modelOverride: "suggested-model",
+    });
     await f.invoke("agent_end", successfulReply);
-    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.calls.map(({ path }) => path), ["/route", "/outcome"]);
   } finally {
     await f.command("feedback on");
   }
@@ -252,12 +233,4 @@ test("route calls and feedback cards report their outcome", async (t) => {
   assert.deepEqual(failing.events.filter((e) => e.kind === "card"), [
     { kind: "card", ok: false, channel: "telegram", detail: "bridge_http_502" },
   ]);
-});
-
-test("pin detection compares with the agent's own model in agents.entries", () => {
-  const ctx = { agentId: "main", modelProviderId: "openai", modelId: "gpt-6.2-sol" };
-  const defaults = { model: { primary: "nvidia/nemotron" } };
-  const ownModel = { agents: { defaults, entries: { main: { model: { primary: "openai/gpt-6.2-sol" } } } } };
-  assert.equal(__testHelpers.hasExplicitModelSelection(ownModel, ctx), false);
-  assert.equal(__testHelpers.hasExplicitModelSelection({ agents: { defaults } }, ctx), true);
 });

@@ -22,7 +22,6 @@ const {
   resetInMemoryRoutingState,
   normalizeAgentEndEvent,
   toModelRef,
-  hasExplicitModelSelection,
   isConfiguredOwner,
   formatRouteInfo,
   formatDiagnostics,
@@ -292,14 +291,6 @@ test("model refs compare with the provider prefix", () => {
   assert.equal(toModelRef("openrouter", "google/gemma:free"), "openrouter/google/gemma:free");
   assert.equal(toModelRef("openai", "openai/gpt"), "openai/gpt");
   assert.equal(toModelRef("openai", undefined), undefined);
-});
-
-test("a run off the configured default is left alone by the router", () => {
-  const config = { agents: { defaults: { model: { primary: "nvidia/default" } } } };
-  assert.equal(hasExplicitModelSelection(config, { modelProviderId: "openai", modelId: "pinned" }), true);
-  assert.equal(hasExplicitModelSelection(config, { modelProviderId: "nvidia", modelId: "default" }), false);
-  assert.equal(hasExplicitModelSelection(config, {}), false);
-  assert.equal(hasExplicitModelSelection({}, { modelProviderId: "openai", modelId: "pinned" }), false);
 });
 
 test("the /route shortcut only accepts configured owners", () => {
