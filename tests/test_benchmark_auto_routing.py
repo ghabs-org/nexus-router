@@ -239,3 +239,27 @@ def test_refresh_adopts_a_future_benchmark_leader_without_policy_or_local_histor
         "dimension": "reasoning", "score": .97, "source": "benchmark:artificialanalysis",
     }
     assert updated.decision_id is None
+
+
+def test_auto_mode_excludes_unbenchmarked_models_without_static_task_policy():
+    ranked = score_models(
+        ClassifierOutput(task_type="reasoning", complexity="medium", confidence=.99),
+        [model(OLD, .8), model(NEW, .99, "global:default")],
+        {}, {}, routing_policy={"routing": {}}, route_mode="auto",
+    )
+    assert ranked[0].model_id == OLD
+    rejected = next(s for s in ranked if s.model_id == NEW)
+    assert rejected.excluded and rejected.exclusion_reason == "no_task_benchmark"
+
+
+def test_auto_mode_falls_back_when_no_benchmarked_model_is_eligible():
+    unbenchmarked = model(NEW, .85, "global:default")
+    unhealthy_benched = model("bad/benched", .99)
+    ranked = score_models(
+        ClassifierOutput(task_type="reasoning", complexity="medium", confidence=.99),
+        [unbenchmarked, unhealthy_benched],
+        {"bad": ProviderHealth(provider="bad", health_score=.1)}, {},
+        routing_policy={"routing": {}}, route_mode="auto",
+    )
+    eligible = [s for s in ranked if not s.excluded]
+    assert [s.model_id for s in eligible] == [NEW]

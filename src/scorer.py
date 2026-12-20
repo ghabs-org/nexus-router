@@ -480,6 +480,20 @@ def score_models(
     # Sort eligible descending by total score
     eligible.sort(key=lambda x: x.total_score, reverse=True)
     if benchmark_mode and any(s.benchmark_score is not None for s in eligible):
+        # Reject unbenchmarked models even when routing.yaml has no static
+        # candidate list for this task; listed candidates remain allowed.
+        kept = []
+        for s in eligible:
+            if s.benchmark_score is None and s.model_id not in preference_order:
+                excluded.append(ModelScore(
+                    model_id=s.model_id, provider=s.provider,
+                    total_score=0.0, task_fit=0.0, health=0.0,
+                    preference=0.0, learned=0.0, cost=0.0, speed=0.0,
+                    excluded=True, exclusion_reason="no_task_benchmark",
+                ))
+            else:
+                kept.append(s)
+        eligible = kept
         # Published task evidence beats static preference and cold-start priors.
         # All hard exclusions above still apply; exhausted quota drops to the back.
         eligible.sort(key=lambda s: (

@@ -54,6 +54,7 @@ models:
 # Flat-rate logins: no per-call price, so their marginal cost is 0.
 subscription_providers:
   - subscription
+  - cli-proxy
   - openai-codex
   - github-copilot
   - google-antigravity

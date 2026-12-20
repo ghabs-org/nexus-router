@@ -43,129 +43,33 @@ cli_proxy:
   routes:
     STATELESS_HOUSEKEEPING: ["local:qwen3:8b", "nvidia:google/gemma-4-31b-it", "openai-codex:gpt-6-luna", "subscription:cc:sonnet", "subscription:agy:gem-4-neon-low"]
     SUBAGENT_WORKER: ["local:qwen3:8b", "nvidia:google/gemma-4-31b-it", "openai-codex:gpt-6-luna", "subscription:cc:sonnet", "subscription:agy:gem-4-neon-low"]
-    MAIN_PLANNING: ["anthropic:claude-opus-5-5", "openai-codex:gpt-6-astra", "subscription:cc:sonnet", "subscription:agy:gem-4-neon-low"]
-    MAIN_EXECUTION: ["anthropic:claude-opus-5-5", "openai-codex:gpt-6.1-sol", "subscription:cc:sonnet", "subscription:agy:gem-4-neon-low"]
+    MAIN_PLANNING: ["anthropic:claude-opus-5-5", "openai-codex:gpt-6.3-astra", "subscription:cc:sonnet", "subscription:agy:gem-4-neon-low"]
+    MAIN_EXECUTION: ["anthropic:claude-opus-5-5", "openai-codex:gpt-6.2-sol", "subscription:cc:sonnet", "subscription:agy:gem-4-neon-low"]
 
+# Benchmark-backed tasks (coding, code_review, reasoning, summarization,
+# long_context, vision, general_chat) rank automatically from live benchmarks
+# in src/scorer.py; only tasks without published benchmark dimensions need
+# static candidate lists here.
 routing:
-
-  coding:
-    description: "Code generation, implementation, bug fixing, refactoring"
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6-astra
-        priority: 2
-      - model: openai/gpt-6.1-sol
-        priority: 3
-      - model: google-antigravity/gemini-4-neon-high
-        priority: 4
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 5
-
-  code_review:
-    description: "Code review, diff analysis, PR audit, quality feedback"
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6-astra
-        priority: 2
-      - model: openai/gpt-6.1-sol
-        priority: 3
-      - model: google-antigravity/gemini-4-neon-high
-        priority: 4
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 5
-
-  reasoning:
-    description: "Planning, strategy, comparison, decision-making, architecture"
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6-astra
-        priority: 2
-      - model: openai/gpt-6.1-sol
-        priority: 3
-      - model: google-antigravity/gemini-4-neon-high
-        priority: 4
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 5
-
-  summarization:
-    description: "Summarize, extract, distill, TL;DR, synthesis of large content"
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6.1-sol
-        priority: 2
-      - model: openai/gpt-6-luna
-        priority: 3
-      - model: google-antigravity/gemini-4-carbon-medium
-        priority: 4
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 5
 
   fast_utility:
     description: "Quick lookups, simple rewrites, short answers, minor edits"
     candidates:
       - model: openai/gpt-6-luna
         priority: 1
-      - model: nvidia/nemotron-3-ultra-550b-a55b
+      - model: nvidia/z-ai/glm-5.3-flash
         priority: 2
-      - model: nvidia/google/gemma-4-31b-it
+      - model: nvidia/nemotron-3-ultra-550b-a55b
         priority: 3
       - model: google-antigravity/gemini-4-carbon-low
         priority: 4
 
-  long_context:
-    description: "Large documents, many files, long transcripts, multi-section analysis"
-    min_context: 200000
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6.1-sol
-        priority: 2
-      - model: openai/gpt-6-astra
-        priority: 3
-      - model: google-antigravity/gemini-4-neon-high
-        priority: 4
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 5
-
-  vision:
-    description: "Image understanding, screenshots, diagrams, photos"
-    requires_vision: true
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6-astra
-        priority: 2
-      - model: openai/gpt-6.1-sol
-        priority: 3
-      - model: google-antigravity/gemini-4-neon-high
-        priority: 4
-      - model: nvidia/google/gemma-4-31b-it
-        priority: 5
-
-  general_chat:
-    description: "Conversational, general questions, advice, non-specialized tasks"
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6.1-sol
-        priority: 2
-      - model: openai/gpt-6-luna
-        priority: 3
-      - model: google-antigravity/gemini-4-carbon-medium
-        priority: 4
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 5
-
   eco:
     description: "Environmentally friendly, efficient, small-footprint models"
     candidates:
-      - model: nvidia/nemotron-3-ultra-550b-a55b
+      - model: nvidia/moonshotai/kimi-k3.1-pro
         priority: 1
-      - model: nvidia/google/gemma-4-31b-it
+      - model: nvidia/z-ai/glm-5.3-flash
         priority: 2
       - model: openai/gpt-6-luna
         priority: 3

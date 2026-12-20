@@ -136,6 +136,12 @@ def _benchmark_entry_is_usable(entry: dict) -> bool:
     return True
 
 
+_CLI_PROXY_PROVIDERS = {"cli-proxy", "subscription"}
+_EFFORT_SUFFIX_PROVIDERS = {"cli-proxy", "subscription", "google-antigravity"}
+_CLI_PROXY_BACKENDS = {"cc", "codex", "agy", "copilot", "opencode"}
+_CLAUDE_SHORT_FAMILIES = ("opus", "sonnet", "haiku", "fable", "mythos")
+
+
 def _benchmark_model_signature(model_key: str) -> str:
     """Provider-agnostic model signature for benchmark inheritance.
 
@@ -145,13 +151,23 @@ def _benchmark_model_signature(model_key: str) -> str:
     Claude models can inherit public benchmark stats gathered through another
     provider.
     """
-    model = model_key.split("/", 1)[-1].lower()
+    provider, sep, tail = model_key.partition("/")
+    provider_lower = provider.lower() if sep else ""
+    model = (tail if sep else provider).lower()
+    if provider_lower in _CLI_PROXY_PROVIDERS and ":" in model:
+        backend, rest = model.split(":", 1)
+        if backend in _CLI_PROXY_BACKENDS:
+            model = rest
+            model = re.sub(r":(low|medium|high|xhigh|max)$", "", model)
+            if model.endswith("-free"):
+                model = model[:-5]
     if model.startswith("anthropic."):
         model = model.removeprefix("anthropic.")
     vendor_prefixes = (
         "anthropic",
         "google",
         "openai",
+        "opencode",
         "qwen",
         "x-ai",
         "meta-llama",
@@ -163,6 +179,8 @@ def _benchmark_model_signature(model_key: str) -> str:
         "minimax",
         "stepfun-ai",
         "stepfun",
+        "tencent",
+        "xiaomi",
         "z-ai",
         "nvidia",
         "poolside",
@@ -172,6 +190,13 @@ def _benchmark_model_signature(model_key: str) -> str:
             if model.startswith(prefix):
                 model = model.removeprefix(prefix)
                 break
+    if provider_lower in _CLI_PROXY_PROVIDERS:
+        if model.startswith("gem-"):
+            model = "gemini-" + model[4:]
+        elif any(model.startswith(f"{fam}-") for fam in _CLAUDE_SHORT_FAMILIES):
+            model = "claude-" + model
+    if provider_lower in _EFFORT_SUFFIX_PROVIDERS:
+        model = re.sub(r"-(low|medium|high)$", "", model)
     model = re.sub(r"-v1(?::0)?$", "", model)
     model = re.sub(r"-202[0-9]{5}$", "", model)
     return model.replace(".", "-").replace(":thinking", "")
