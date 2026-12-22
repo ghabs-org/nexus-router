@@ -177,6 +177,8 @@ CREATE TABLE IF NOT EXISTS provider_health_state (
   auth                       TEXT,
   quota                      TEXT,
   quota_remaining_ratio      REAL,
+  quota_reset_at             TEXT,
+  quota_updated_at           TEXT,
   recent_error_rate          REAL DEFAULT 0,
   rate_limit_risk            REAL DEFAULT 0,
   consecutive_rate_limits    INTEGER DEFAULT 0,
@@ -207,6 +209,8 @@ CREATE TABLE IF NOT EXISTS providers (
   auth_status                TEXT DEFAULT 'unknown',
   quota_status               TEXT DEFAULT 'unknown',
   quota_remaining_ratio      REAL,
+  quota_reset_at             TEXT,
+  quota_updated_at           TEXT,
   recent_error_rate          REAL DEFAULT 0,
   rate_limit_risk            REAL DEFAULT 0,
   consecutive_rate_limits    INTEGER DEFAULT 0,
@@ -408,7 +412,7 @@ SELECT
   AVG(latency_ms) AS avg_latency_ms,
   MAX(observed_at) AS last_observed
 FROM provider_health_log
-WHERE observed_at >= datetime('now', '-48 hours')
+WHERE julianday(observed_at) >= julianday('now', '-48 hours')
 GROUP BY provider
 ORDER BY provider;
 

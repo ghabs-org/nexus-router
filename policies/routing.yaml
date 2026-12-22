@@ -78,6 +78,10 @@ scoring:
   confidence_gate:
     min_confidence: 0.65
 
+  # Opt-in subscription and quota-aware ranking (Phase 2). Keep off until evaluated.
+  quota_awareness:
+    enabled: false
+
   fitted_weights:
     enabled: true
     min_samples_per_task: 40

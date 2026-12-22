@@ -1,5 +1,6 @@
 """Explainability, provider filter, A/B experiments, per-model cooldowns, diagnostics."""
 
+import json
 import threading
 from http.server import ThreadingHTTPServer
 
@@ -13,10 +14,52 @@ from src.types import ClassifierOutput, PreSignals
 CODING = ClassifierOutput(task_type="coding", complexity="medium", confidence=0.9, needs_tools=True)
 
 
+def _deterministic_registry(tmp_path):
+    reg_path = tmp_path / "models.json"
+    models = [
+        {
+            "id": "openai-codex/gpt-5.4",
+            "provider": "openai-codex",
+            "features": {"contextWindow": 266000, "supportsVision": True, "supportsTools": True},
+            "availability": {"authed": True, "available": True},
+            "scores": {"coding": 0.96, "review": 0.85, "reasoning": 0.88, "summarize": 0.78, "fast": 0.68, "cost": 0.55, "eco": 0.50, "context": 0.82, "vision": 0.75},
+            "scoreSource": {"coding": "benchmark:livebench", "reasoning": "benchmark:artificialanalysis"},
+        },
+        {
+            "id": "openai-codex/gpt-5.3-codex",
+            "provider": "openai-codex",
+            "features": {"contextWindow": 266000, "supportsVision": True, "supportsTools": True},
+            "availability": {"authed": True, "available": True},
+            "scores": {"coding": 0.93, "review": 0.82, "reasoning": 0.84, "summarize": 0.76, "fast": 0.70, "cost": 0.60, "eco": 0.55, "context": 0.82, "vision": 0.70},
+            "scoreSource": {"coding": "benchmark:livebench", "reasoning": "benchmark:artificialanalysis"},
+        },
+        {
+            "id": "nvidia/deepseek-ai/deepseek-v3.2",
+            "provider": "nvidia",
+            "features": {"contextWindow": 128000, "supportsVision": False, "supportsTools": True, "is_free": True},
+            "availability": {"authed": True, "available": True},
+            "scores": {"coding": 0.86, "review": 0.78, "reasoning": 0.82, "summarize": 0.75, "fast": 0.75, "cost": 1.0, "eco": 0.70, "context": 0.70, "vision": 0.0},
+            "scoreSource": {"coding": "benchmark:livebench", "reasoning": "benchmark:artificialanalysis"},
+        },
+        {
+            "id": "nvidia/qwen/qwen3.5-122b-a10b",
+            "provider": "nvidia",
+            "features": {"contextWindow": 128000, "supportsVision": False, "supportsTools": True, "is_free": True},
+            "availability": {"authed": True, "available": True},
+            "scores": {"coding": 0.82, "review": 0.75, "reasoning": 0.79, "summarize": 0.74, "fast": 0.80, "cost": 1.0, "eco": 0.75, "context": 0.70, "vision": 0.0},
+            "scoreSource": {"coding": "benchmark:livebench", "reasoning": "benchmark:artificialanalysis"},
+        },
+    ]
+    reg_path.write_text(json.dumps({"models": models}))
+    return reg_path
+
+
 @pytest.fixture
 def router(monkeypatch, tmp_path):
+    reg_path = _deterministic_registry(tmp_path)
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "router.sqlite")
-    return Router(persist=True)
+    monkeypatch.setattr(db, "REGISTRY_FILE", reg_path)
+    return Router(registry_path=reg_path, persist=True)
 
 
 def test_allowed_providers_restricts_selection_and_fallbacks(router):

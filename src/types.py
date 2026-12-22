@@ -48,6 +48,10 @@ class ProviderHealth:
     auth: str = "unknown"             # ok|expired|missing|unknown
     quota: str = "unknown"            # healthy|low|exhausted|unknown
     quota_remaining_ratio: Optional[float] = None  # 0.0–1.0 when known
+    quota_reset_at: Optional[str] = None
+    quota_updated_at: Optional[str] = None
+    allow_primary: bool = True
+    allow_fallback: bool = True
     recent_error_rate: float = 0.0    # 0.0–1.0
     rate_limit_risk: float = 0.0      # 0.0–1.0
     consecutive_rate_limits: int = 0
@@ -84,6 +88,7 @@ class ModelScore:
     benchmark_score: Optional[float] = None
     benchmark_dimension: Optional[str] = None
     benchmark_source: Optional[str] = None
+    quota_explanation: Optional[dict] = None
 
 
 @dataclass

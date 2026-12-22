@@ -91,8 +91,12 @@ def router():
 
 class TestScorer:
 
-    def test_new_router_catalog_models_are_available(self, authed_models):
-        models = {m["id"]: m for m in authed_models}
+    def test_new_router_catalog_models_are_available(self):
+        # Explicit committed-catalog contract check, independent of live host state.
+        committed_path = Path(__file__).parent.parent / "generated" / "models.json"
+        with open(committed_path) as f:
+            catalog = json.load(f)["models"]
+        models = {m["id"]: m for m in catalog if m["availability"]["authed"]}
         expected = {
             "openai-codex/gpt-5.4": None,
             "openai-codex/gpt-5.3-codex": None,
@@ -116,31 +120,71 @@ class TestScorer:
         assert top.task_fit >= 0.88
         assert top.health >= 0.80
 
-    def test_code_review_prefers_claude(self, authed_models, provider_health_ok):
+    def test_code_review_prefers_claude(self):
+        models = [
+            {
+                "id": "anthropic/claude-opus-4-6",
+                "provider": "anthropic",
+                "scores": {"coding": 0.90, "review": 0.96, "reasoning": 0.94, "summarize": 0.85, "fast": 0.65, "cost": 0.50, "context": 0.85, "vision": 0.80},
+                "scoreSource": {"coding": "benchmark:livebench", "reasoning": "benchmark:artificialanalysis", "review": "derived:benchmark_coding_reasoning"},
+                "features": {"contextWindow": 200_000, "supportsVision": True},
+                "availability": {"authed": True, "available": True},
+            },
+            {
+                "id": "openai-codex/gpt-5.4",
+                "provider": "openai-codex",
+                "scores": {"coding": 0.95, "review": 0.82, "reasoning": 0.86, "summarize": 0.78, "fast": 0.70, "cost": 0.55, "context": 0.85, "vision": 0.75},
+                "scoreSource": {"coding": "benchmark:livebench", "reasoning": "benchmark:artificialanalysis", "review": "derived:benchmark_coding_reasoning"},
+                "features": {"contextWindow": 266_000, "supportsVision": True},
+                "availability": {"authed": True, "available": True},
+            },
+        ]
+        health = {
+            "anthropic": ProviderHealth(provider="anthropic", auth="ok", quota="healthy", health_score=0.95),
+            "openai-codex": ProviderHealth(provider="openai-codex", auth="ok", quota="healthy", health_score=0.95),
+        }
         classifier = ClassifierOutput(task_type="code_review", complexity="medium", confidence=0.85)
-        scored = score_models(classifier, authed_models, provider_health_ok, {})
+        scored = score_models(classifier, models, health, {})
         eligible = [s for s in scored if not s.excluded]
         assert eligible
-        # Top model should be a Claude variant
         assert "claude" in eligible[0].model_id.lower(), \
             f"Expected Claude for code review, got {eligible[0].model_id}"
 
-    def test_vision_excludes_text_only_models(self, authed_models, provider_health_ok):
-        classifier = ClassifierOutput(task_type="vision", needs_vision=True, confidence=0.90)
-        scored = score_models(classifier, authed_models, provider_health_ok, {})
-        text_only_grok = [
-            s for s in scored
-            if s.model_id in {
-                "github-copilot/grok-code-fast-1",
-                "openrouter/x-ai/grok-3",
-                "openrouter/x-ai/grok-3-beta",
-                "openrouter/x-ai/grok-3-mini",
-                "openrouter/x-ai/grok-3-mini-beta",
-                "openrouter/x-ai/grok-code-fast-1",
-            }
+    def test_vision_excludes_text_only_models(self):
+        models = [
+            {
+                "id": "openai-codex/gpt-5.4",
+                "provider": "openai-codex",
+                "scores": {"coding": 0.92, "review": 0.84, "reasoning": 0.88, "summarize": 0.78, "fast": 0.70, "cost": 0.55, "context": 0.85, "vision": 0.80},
+                "features": {"contextWindow": 266_000, "supportsVision": True},
+                "availability": {"authed": True, "available": True},
+            },
+            {
+                "id": "github-copilot/grok-code-fast-1",
+                "provider": "github-copilot",
+                "scores": {"coding": 0.82, "review": 0.74, "reasoning": 0.75, "summarize": 0.70, "fast": 0.90, "cost": 0.85, "context": 0.80, "vision": 0.0},
+                "features": {"contextWindow": 200_000, "supportsVision": False},
+                "availability": {"authed": True, "available": True},
+            },
+            {
+                "id": "openrouter/x-ai/grok-3",
+                "provider": "openrouter",
+                "scores": {"coding": 0.84, "review": 0.76, "reasoning": 0.82, "summarize": 0.74, "fast": 0.75, "cost": 0.65, "context": 0.80, "vision": 0.0},
+                "features": {"contextWindow": 131_072, "supportsVision": False},
+                "availability": {"authed": True, "available": True},
+            },
         ]
+        health = {
+            "openai-codex": ProviderHealth(provider="openai-codex", auth="ok", quota="healthy", health_score=0.95),
+            "github-copilot": ProviderHealth(provider="github-copilot", auth="ok", quota="healthy", health_score=0.95),
+            "openrouter": ProviderHealth(provider="openrouter", auth="ok", quota="healthy", health_score=0.95),
+        }
+        classifier = ClassifierOutput(task_type="vision", needs_vision=True, confidence=0.90)
+        scored = score_models(classifier, models, health, {})
+        text_only_grok = [s for s in scored if "grok" in s.model_id]
         assert text_only_grok, "Expected text-only Grok variants in scored models"
         assert all(s.excluded for s in text_only_grok), "Text-only models should be excluded from vision task"
+        assert any(s.model_id == "openai-codex/gpt-5.4" and not s.excluded for s in scored)
 
     def test_long_context_excludes_small_context_models(self, provider_health_ok):
         classifier = ClassifierOutput(
@@ -991,6 +1035,7 @@ class TestClassifier:
             raise AssertionError(f"Unexpected command: {cmd}")
 
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.setattr("src.classifier._prepare_openclaw_profile", lambda *args, **kwargs: None)
         monkeypatch.setattr("src.classifier._call_direct_provider_classifier", lambda *args, **kwargs: None)
         monkeypatch.setattr("src.classifier._run_codex_classifier_turn", lambda *args, **kwargs: None)
         monkeypatch.setattr("src.classifier.shutil.which", lambda b: "/usr/bin/openclaw" if b == "openclaw" else None)
@@ -1257,14 +1302,8 @@ class TestRouteProvenance:
 
 
 def test_load_model_stats_includes_feedback_preferences(tmp_path, monkeypatch):
-    import importlib
-    import os
-
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "routing.sqlite"))
-    import src.paths as paths
     import src.db as db
-    importlib.reload(paths)
-    importlib.reload(db)
+
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "routing.sqlite")
 
     db.ensure_schema()
@@ -1291,11 +1330,9 @@ def test_load_model_stats_includes_feedback_preferences(tmp_path, monkeypatch):
 
 
 def test_record_feedback_normalizes_unknown_reason_tag_to_other(tmp_path, monkeypatch):
-    import importlib
-
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "routing.sqlite"))
     import src.db as db
-    importlib.reload(db)
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "routing.sqlite")
 
     db.ensure_schema()
     conn = db._connect()
@@ -1327,11 +1364,8 @@ def test_record_feedback_normalizes_unknown_reason_tag_to_other(tmp_path, monkey
 
 
 def test_load_model_stats_maps_too_cheap_feedback_to_selected_model_when_preferred_model_missing(tmp_path, monkeypatch):
-    import importlib
-
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "routing.sqlite"))
     import src.db as db
-    importlib.reload(db)
+
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "routing.sqlite")
 
     db.ensure_schema()
@@ -1361,13 +1395,17 @@ def test_load_model_stats_maps_too_cheap_feedback_to_selected_model_when_preferr
 
 
 def test_provider_table_seed_enables_only_primary_runtime_providers(tmp_path, monkeypatch):
-    import importlib
-
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "routing.sqlite"))
-    import src.paths as paths
     import src.db as db
-    importlib.reload(paths)
-    importlib.reload(db)
+
+    reg_path = tmp_path / "models.json"
+    reg_path.write_text(json.dumps({
+        "models": [
+            {"id": "anthropic/claude-opus-4-6", "provider": "anthropic"},
+            {"id": "github-copilot/gpt-5", "provider": "github-copilot"},
+        ]
+    }))
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "routing.sqlite")
+    monkeypatch.setattr(db, "REGISTRY_FILE", reg_path)
 
     db.ensure_schema()
     conn = db._connect()
@@ -1395,15 +1433,11 @@ def test_provider_table_seed_enables_only_primary_runtime_providers(tmp_path, mo
 
 
 def test_disabled_provider_control_returns_zero_health(tmp_path, monkeypatch):
-    import importlib
-
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "routing.sqlite"))
-    import src.paths as paths
     import src.db as db
     import src.health as health
-    importlib.reload(paths)
-    importlib.reload(db)
-    importlib.reload(health)
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "routing.sqlite")
+    monkeypatch.setattr(db, "REGISTRY_FILE", tmp_path / "models.json")
 
     db.ensure_schema()
     conn = db._connect()
@@ -1456,7 +1490,11 @@ def test_confidence_gate_respects_routing_yaml_threshold_override(tmp_path):
     assert decision.selected_component_contributions
 
 
-def test_router_applies_activated_fitted_weight_artifact(tmp_path):
+def test_router_applies_activated_fitted_weight_artifact(tmp_path, monkeypatch):
+    monkeypatch.setattr(router_module, "load_provider_health", lambda: {})
+    monkeypatch.setattr(router_module, "load_model_stats", lambda: {})
+    monkeypatch.setattr(router_module, "load_model_metadata", lambda: {})
+    monkeypatch.setattr(router_module, "cooling_models", lambda _task: set())
     registry_path = tmp_path / "models.json"
     registry_path.write_text(
         json.dumps(
@@ -1526,14 +1564,10 @@ def test_shadow_compiled_prompt_persists_for_training(tmp_path, monkeypatch):
     Auto mode still skips compiled-prompt persistence to avoid polluting
     training data; source_type stays on the record for purity filtering.
     """
-    import importlib
-
     import src.db as db
-    import src.paths as paths
 
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "routing.sqlite"))
-    importlib.reload(paths)
-    importlib.reload(db)
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "routing.sqlite")
+    monkeypatch.setattr(db, "REGISTRY_FILE", tmp_path / "models.json")
     monkeypatch.setattr("src.router.write_decision", db.write_decision)
     from src.router import Router
 
@@ -1557,11 +1591,8 @@ def test_shadow_compiled_prompt_persists_for_training(tmp_path, monkeypatch):
     assert auto.decision_id is None, "auto compiled-prompt probes must not persist"
 
 def test_set_and_load_model_is_free_metadata(tmp_path, monkeypatch):
-    import importlib
-
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "routing.sqlite"))
     import src.db as db
-    importlib.reload(db)
+
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "routing.sqlite")
 
     db.ensure_schema()

@@ -18,6 +18,7 @@ import re
 from typing import Optional
 
 from .types import ClassifierOutput, ModelScore, ProviderHealth
+from .quota_policy import compute_quota_aware_score, resolve_config as resolve_quota_config
 
 # ── Scoring weights (can be overridden from routing.yaml) ────────────────────
 DEFAULT_WEIGHTS = {
@@ -109,6 +110,8 @@ def score_models(
     route_mode: Optional[str] = None,
     free_only: bool = False,
     cooling_models: Optional[set[str]] = None,
+    quota_awareness: Optional[dict] = None,
+    now: Optional[datetime] = None,
 ) -> list[ModelScore]:
     """
     Score all candidate models and return a ranked list.
@@ -164,6 +167,8 @@ def score_models(
     }
     _policy_preference_cfg = ((routing_policy or {}).get("feedback", {}) or {}).get("model_preference", {}) or {}
     preference_cfg = {**_preference_defaults, **{k: v for k, v in _policy_preference_cfg.items() if v is not None}}
+    qa_cfg = resolve_quota_config(quota_awareness)
+    qa_enabled = bool(qa_cfg["enabled"])
 
     eligible  = []
     excluded  = []
@@ -281,6 +286,14 @@ def score_models(
         # Provider health hard cutoff
         ph = provider_health.get(provider)
         health_score = ph.health_score if ph else 0.85  # assume reasonable if no data
+        if ph is not None and not ph.allow_primary and not ph.allow_fallback:
+            excluded.append(ModelScore(
+                model_id=model_id, provider=provider,
+                total_score=0.0, task_fit=0.0, health=health_score,
+                preference=0.0, learned=0.0, cost=0.0, speed=0.0,
+                excluded=True, exclusion_reason="provider_disallowed",
+            ))
+            continue
         if health_score < HEALTH_HARD_CUTOFF:
             excluded.append(ModelScore(
                 model_id=model_id, provider=provider,
@@ -454,6 +467,25 @@ def score_models(
                 quota_penalty=quota_penalty,
             )
 
+        quota_explanation = None
+        score_mechanisms = list(score_mechanisms_base)
+        if qa_enabled:
+            expected_quality = benchmark[0] if benchmark is not None else quality_component
+            total, quota_explanation = compute_quota_aware_score(
+                model_id=model_id,
+                provider=provider,
+                expected_quality=expected_quality,
+                reliability=reliability_component,
+                provider_health=ph,
+                fallback_cost_score=cost_score,
+                now=now,
+                cfg=qa_cfg,
+            )
+            component_scores["quota_score"] = quota_explanation["quota_score"]
+            component_scores["marginal_cost_score"] = quota_explanation["marginal_cost_score"]
+            component_scores["quota_aware_score"] = total
+            score_mechanisms.append("quota_awareness")
+
         eligible.append(ModelScore(
             model_id=model_id,
             provider=provider,
@@ -471,10 +503,11 @@ def score_models(
             eco=round(eco_score, 4),
             component_scores=component_scores,
             component_contributions=component_contributions,
-            score_mechanisms=list(score_mechanisms_base),
+            score_mechanisms=score_mechanisms,
             benchmark_score=benchmark[0] if benchmark else None,
             benchmark_dimension=benchmark[1] if benchmark else None,
             benchmark_source=benchmark[2] if benchmark else None,
+            quota_explanation=quota_explanation,
         ))
 
     # Sort eligible descending by total score
@@ -494,16 +527,32 @@ def score_models(
             else:
                 kept.append(s)
         eligible = kept
-        # Published task evidence beats static preference and cold-start priors.
-        # All hard exclusions above still apply; exhausted quota drops to the back.
+        if qa_enabled:
+            eligible.sort(key=lambda s: (
+                not (s.quota_explanation or {}).get("allow_primary", True),
+                (s.component_scores or {}).get("quota_penalty", 0.0) >= 1.0,
+                -s.total_score,
+                -(s.benchmark_score if s.benchmark_score is not None else -1.0),
+                s.model_id,
+            ))
+        else:
+            # Published task evidence beats static preference and cold-start priors.
+            # All hard exclusions above still apply; exhausted quota drops to the back.
+            eligible.sort(key=lambda s: (
+                (s.component_scores or {}).get("quota_penalty", 0.0) >= 1.0,
+                -(s.benchmark_score if s.benchmark_score is not None else -1.0),
+                -s.total_score,
+                s.model_id,
+            ))
+        for score in eligible:
+            score.score_mechanisms.append("benchmark_priority")
+    elif qa_enabled:
         eligible.sort(key=lambda s: (
+            not (s.quota_explanation or {}).get("allow_primary", True),
             (s.component_scores or {}).get("quota_penalty", 0.0) >= 1.0,
-            -(s.benchmark_score if s.benchmark_score is not None else -1.0),
             -s.total_score,
             s.model_id,
         ))
-        for score in eligible:
-            score.score_mechanisms.append("benchmark_priority")
     elif policy_ordered:
         # With no usable task benchmark, keep the existing policy fallback.
         eligible.sort(key=lambda x: (

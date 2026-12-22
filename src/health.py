@@ -39,7 +39,10 @@ def _parse_iso8601(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value)
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     except Exception:
         return None
 
@@ -50,12 +53,36 @@ def _soft_ban_window_for_streak(streak: int) -> timedelta:
     return RATE_LIMIT_SOFT_BAN_WINDOWS.get(streak, RATE_LIMIT_SOFT_BAN_MAX)
 
 
-def _row_to_provider_health(pid: str, data: dict) -> ProviderHealth:
+def is_quota_window_reset(
+    quota_reset_at: Optional[str],
+    quota_updated_at: Optional[str],
+    now: Optional[datetime] = None,
+) -> bool:
+    """True when a known quota reset timestamp has elapsed since the last quota observation."""
+    reset_dt = _parse_iso8601(quota_reset_at)
+    if reset_dt is None:
+        return False
+    current = now if now is not None else _now_dt()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    else:
+        current = current.astimezone(timezone.utc)
+    if reset_dt > current:
+        return False
+    updated_dt = _parse_iso8601(quota_updated_at)
+    return updated_dt is None or updated_dt < reset_dt
+
+
+def _row_to_provider_health(pid: str, data: dict, control: Optional[dict] = None) -> ProviderHealth:
     return ProviderHealth(
         provider=pid,
         auth=data.get("auth", "unknown"),
         quota=data.get("quota", "unknown"),
         quota_remaining_ratio=data.get("quota_remaining_ratio"),
+        quota_reset_at=data.get("quota_reset_at"),
+        quota_updated_at=data.get("quota_updated_at"),
+        allow_primary=bool(control.get("allow_primary", 1)) if control else True,
+        allow_fallback=bool(control.get("allow_fallback", 1)) if control else True,
         recent_error_rate=float(data.get("recent_error_rate") or 0.0),
         rate_limit_risk=float(data.get("rate_limit_risk") or 0.0),
         consecutive_rate_limits=int(data.get("consecutive_rate_limits") or 0),
@@ -82,6 +109,8 @@ def load_provider_health(providers: Optional[list[str]] = None) -> dict[str, Pro
             "auth": control.get("auth_status", "unknown"),
             "quota": control.get("quota_status", "unknown"),
             "quota_remaining_ratio": control.get("quota_remaining_ratio"),
+            "quota_reset_at": control.get("quota_reset_at"),
+            "quota_updated_at": control.get("quota_updated_at"),
             "recent_error_rate": control.get("recent_error_rate", 0.0),
             "rate_limit_risk": control.get("rate_limit_risk", 0.0),
             "consecutive_rate_limits": control.get("consecutive_rate_limits", 0),
@@ -103,6 +132,10 @@ def load_provider_health(providers: Optional[list[str]] = None) -> dict[str, Pro
                 auth=data.get("auth", "unknown"),
                 quota=data.get("quota", "unknown"),
                 quota_remaining_ratio=data.get("quota_remaining_ratio"),
+                quota_reset_at=data.get("quota_reset_at"),
+                quota_updated_at=data.get("quota_updated_at"),
+                allow_primary=bool(control.get("allow_primary", 1)) if control else True,
+                allow_fallback=bool(control.get("allow_fallback", 1)) if control else True,
                 recent_error_rate=float(data.get("recent_error_rate") or 0.0),
                 rate_limit_risk=float(data.get("rate_limit_risk") or 0.0),
                 consecutive_rate_limits=int(data.get("consecutive_rate_limits") or 0),
@@ -119,6 +152,8 @@ def load_provider_health(providers: Optional[list[str]] = None) -> dict[str, Pro
             "auth": data.get("auth", "unknown"),
             "quota": data.get("quota", "unknown"),
             "quotaRemainingRatio": data.get("quota_remaining_ratio"),
+            "quotaResetAt": data.get("quota_reset_at"),
+            "quotaUpdatedAt": data.get("quota_updated_at"),
             "recentErrorRate": data.get("recent_error_rate", 0.0),
             "rateLimitRisk": data.get("rate_limit_risk", 0.0),
             "consecutiveRateLimits": data.get("consecutive_rate_limits", 0),
@@ -134,6 +169,8 @@ def load_provider_health(providers: Optional[list[str]] = None) -> dict[str, Pro
                 "auth": payload["auth"],
                 "quota": payload["quota"],
                 "quota_remaining_ratio": payload["quotaRemainingRatio"],
+                "quota_reset_at": payload["quotaResetAt"],
+                "quota_updated_at": payload["quotaUpdatedAt"],
                 "recent_error_rate": payload["recentErrorRate"],
                 "rate_limit_risk": payload["rateLimitRisk"],
                 "consecutive_rate_limits": payload["consecutiveRateLimits"],
@@ -145,7 +182,13 @@ def load_provider_health(providers: Optional[list[str]] = None) -> dict[str, Pro
                 "health_score": payload["healthScore"],
             })
             data = load_provider_health_state([pid]).get(pid, data)
-        result[pid] = _row_to_provider_health(pid, data)
+        if data.get("quota_reset_at") and is_quota_window_reset(
+            data.get("quota_reset_at"),
+            data.get("quota_updated_at") or data.get("last_check_at"),
+            _now_dt(),
+        ):
+            data = {**data, "quota": "reset", "quota_remaining_ratio": None}
+        result[pid] = _row_to_provider_health(pid, data, control=control)
     return result
 
 
@@ -159,6 +202,14 @@ def _compute_health_score(data: dict) -> float:
     last_check_at = data.get("lastCheckAt")
     latency_updated_at = data.get("latencyUpdatedAt") or last_check_at
     cooldown_until = _parse_iso8601(data.get("rateLimitCooldownUntil"))
+
+    if data.get("quotaResetAt") and is_quota_window_reset(
+        data.get("quotaResetAt"),
+        data.get("quotaUpdatedAt") or last_check_at,
+        _now_dt(),
+    ):
+        quota = "reset"
+        quota_ratio = None
 
     latency_penalty_latency = latency
 
@@ -229,6 +280,8 @@ def record_observation(
     latency_ms: Optional[int] = None,
     http_status: Optional[int] = None,
     quota_remaining_ratio: Optional[float] = None,
+    quota_reset_at: Optional[str] = None,
+    quota_updated_at: Optional[str] = None,
 ):
     existing = load_provider_health_state([provider]).get(provider, {})
 
@@ -236,6 +289,8 @@ def record_observation(
         "auth": auth_status,
         "quota": existing.get("quota", "unknown"),
         "quota_remaining_ratio": existing.get("quota_remaining_ratio"),
+        "quota_reset_at": existing.get("quota_reset_at"),
+        "quota_updated_at": existing.get("quota_updated_at"),
         "recent_error_rate": float(existing.get("recent_error_rate") or 0.0),
         "rate_limit_risk": float(existing.get("rate_limit_risk") or 0.0),
         "consecutive_rate_limits": int(existing.get("consecutive_rate_limits") or 0),
@@ -245,6 +300,13 @@ def record_observation(
         "last_failure_at": existing.get("last_failure_at"),
         "last_check_at": _now_iso(),
     }
+
+    if quota_reset_at is not None:
+        pdata["quota_reset_at"] = quota_reset_at
+    if quota_updated_at is not None:
+        pdata["quota_updated_at"] = quota_updated_at
+    elif quota_state is not None or quota_remaining_ratio is not None or http_status == 429:
+        pdata["quota_updated_at"] = pdata["last_check_at"]
 
     if quota_state is not None:
         pdata["quota"] = quota_state
@@ -303,6 +365,8 @@ def record_observation(
         "auth": pdata["auth"],
         "quota": pdata["quota"],
         "quotaRemainingRatio": pdata.get("quota_remaining_ratio"),
+        "quotaResetAt": pdata.get("quota_reset_at"),
+        "quotaUpdatedAt": pdata.get("quota_updated_at"),
         "recentErrorRate": pdata["recent_error_rate"],
         "rateLimitRisk": pdata["rate_limit_risk"],
         "consecutiveRateLimits": pdata["consecutive_rate_limits"],

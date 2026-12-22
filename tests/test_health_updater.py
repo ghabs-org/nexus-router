@@ -151,3 +151,88 @@ def test_record_observation_clears_rate_limit_soft_ban_after_success(monkeypatch
     assert provider.consecutive_rate_limits == 0
     assert provider.rate_limit_cooldown_until is None
     assert provider.health_score > 0.0
+
+
+def test_cooldown_sql_and_eligibility_agree_across_timestamp_formats(tmp_path, monkeypatch):
+    import pytest
+
+    from src import cli_proxy, cooldowns, db
+    from src.cli_classifier import CallCategory
+    from src.cli_proxy import CliProxy, Target
+    from src.scorer import score_models
+    from src.types import ClassifierOutput
+
+    fixed_now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    fixed_iso = fixed_now.isoformat()
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "router.sqlite")
+    monkeypatch.setattr(db, "REGISTRY_FILE", tmp_path / "models.json")
+    monkeypatch.setattr(db, "_now_iso", lambda: fixed_iso)
+    monkeypatch.setattr(health, "_now_iso", lambda: fixed_iso)
+    monkeypatch.setattr(health, "_now_dt", lambda: fixed_now)
+    monkeypatch.setattr(cooldowns, "_now", lambda: fixed_now)
+    monkeypatch.setattr(cli_proxy, "datetime", FixedDatetime)
+
+    db.ensure_schema()
+    cases = [
+        ("p-expired-t", "2026-12-21T08:00:00+00:00", False),
+        ("p-current", "2026-12-21T12:00:00+00:00", False),
+        ("p-future", "2026-12-21T14:00:00+00:00", True),
+        ("p-null", None, False),
+        ("p-offset-expired", "2026-12-21T14:00:00+04:00", False),  # 10:00 UTC
+        ("p-offset-active", "2026-12-21T09:00:00-05:00", True),    # 14:00 UTC
+        ("p-z-expired", "2026-12-21T08:00:00Z", False),
+        ("p-space-expired", "2026-12-21 08:00:00", False),
+    ]
+    for provider, until, expected_cooling in cases:
+        db.upsert_provider_health_state(provider, {
+            "auth": "ok",
+            "quota": "healthy",
+            "health_score": 0.95,
+            "rate_limit_cooldown_until": until,
+            "last_check_at": fixed_iso,
+        })
+        with db._connect() as conn:
+            conn.execute("UPDATE providers SET enabled=1, status='enabled' WHERE provider=?", (provider,))
+            conn.commit()
+            db._seed_known_providers(conn)
+            conn.commit()
+            row = conn.execute("SELECT health_status FROM providers WHERE provider=?", (provider,)).fetchone()
+        expected_status = "cooldown" if expected_cooling else "healthy"
+        assert row["health_status"] == expected_status, (provider, until, row["health_status"])
+
+        loaded = health.load_provider_health([provider])[provider]
+        models = [{
+            "id": f"{provider}/m",
+            "provider": provider,
+            "scores": {"coding": 0.9, "review": 0.8, "reasoning": 0.8, "summarize": 0.7, "fast": 0.7, "cost": 0.7, "context": 0.8, "vision": 0.7},
+            "features": {"contextWindow": 200_000},
+            "availability": {"authed": True, "available": True},
+        }]
+        scored = score_models(ClassifierOutput(task_type="coding", confidence=0.9), models, {provider: loaded}, {})
+        assert scored[0].excluded is expected_cooling, (provider, until, scored[0])
+
+        proxy = CliProxy({
+            "providers": {provider: {"base_url": "https://example.invalid", "protocols": ["messages"]}},
+            "routes": {"MAIN_EXECUTION": [f"{provider}:m"]},
+        })
+        assert proxy._healthy(Target(provider, "m"), category=CallCategory.MAIN_EXECUTION) is (not expected_cooling)
+
+    # Verify cooldowns.active() compares normalized instants across offsets and NULL.
+    with db._connect() as conn:
+        conn.executemany(
+            "INSERT INTO model_cooldowns (model, scope, failures, window_started_at, cooldown_until) VALUES (?,?,?,?,?)",
+            [
+                ("m/expired-offset", "coding", 0, fixed_iso, "2026-12-21T14:00:00+04:00"),
+                ("m/active-offset", "coding", 0, fixed_iso, "2026-12-21T09:00:00-05:00"),
+                ("m/null", "coding", 0, fixed_iso, None),
+            ],
+        )
+        conn.commit()
+    assert cooldowns.cooling_models("coding") == {"m/active-offset"}
+    assert [r["model"] for r in cooldowns.active("coding")] == ["m/active-offset"]

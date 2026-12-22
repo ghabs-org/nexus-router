@@ -1,0 +1,131 @@
+# Nexus Router improvement plan
+
+Start with Phase 1. Deliver each fix with a regression test and keep policy changes separate from reliability fixes. Phases 2–6 are proposals. Check existing capabilities before adding new behavior, and keep new routing policies opt-in until evaluated.
+
+## Baseline and setup
+
+The review used revision `e41d41d`. Run from the Nexus Router repository root. Activate the environment so subprocesses also use its Python interpreter.
+
+```sh
+git status --short
+source .venv/bin/activate
+python -m pytest -q
+```
+
+The initial local run had 451 passes and seven failures. Rerunning those seven with the environment activated left four failures. Two auto-tune tests had lacked PyYAML in the subprocess interpreter. The provider-seeding test passed on rerun, so check for test-order or state dependence. Live providers were not tested.
+
+## Phase 1 — Reliability and test stability
+
+### 1. Make CLI configuration reload atomic
+
+- [x] In `src/cli_proxy.py`, inspect `_apply` and `_reload_if_changed`. The current code publishes routes and providers before converting pin settings. An invalid `max_pins` can leave a rejected configuration partly active.
+- [x] Validate the complete candidate in local variables, including numeric settings and YAML structure. Publish the validated settings together under the lock. Only then update the modification time and prune obsolete pins.
+- [x] Test a changed route combined with invalid `max_pins`, invalid `pin_ttl_seconds`, and malformed route entries. Verify the prior routes, settings and pins remain usable after each failure and a subsequent valid edit takes effect.
+
+### 2. Handle malformed upstream answers
+
+- [x] In `src/cli_adapters.py`, `convert_response` indexes `choices[0]`. Reproduce with an upstream HTTP 200 containing `{"choices":[]}` during conversion to Messages.
+- [x] Validate the response shape and raise a conversion error handled by `CliProxy._forward`. Exercise missing choices and missing messages as well. Preserve valid tool-only answers and explicit upstream errors.
+- [x] Verify a compatible backup answers before headers are committed, exhausted candidates return a structured error, and a partial stream never triggers replay. Check health and turn records for duplicate entries.
+
+### 3. Correct cooldown comparisons
+
+- [x] Inspect `_seed_known_providers` in `src/db.py`. SQLite compares ISO timestamps containing T against space-separated `datetime('now')` as text. An 08:00 UTC expiry can still appear active at noon on the same day.
+- [x] Compare normalized instants on both sides, for example with SQLite `julianday`. Check related SQL comparisons for the same issue.
+- [x] Test expired, current, future, null and offset-bearing timestamps. Verify stored status and routing eligibility agree when other health controls are healthy.
+
+### 4. Stabilize routing tests
+
+Reproduce the four remaining failures individually and in the suite.
+
+- [x] `tests/test_router.py::TestScorer::test_new_router_catalog_models_are_available` expects `openai-codex/gpt-5.4`.
+- [x] `tests/test_router.py::TestScorer::test_code_review_prefers_claude` selected `cli-proxy/copilot:fable-5.2`.
+- [x] `tests/test_router.py::TestScorer::test_vision_excludes_text_only_models` found no text-only Grok variants.
+- [x] `tests/test_router_v2.py::test_http_route_explain_route_info_and_outcome_cooldown` received HTTP 409 for a Codex-only request.
+- [x] Check intended catalog and provider policy before changing assertions. Fix genuine routing regressions. Use deterministic model, auth, health and benchmark fixtures for behavioral tests. Keep explicit catalog contracts in separate checks.
+- [x] Investigate `test_provider_table_seed_enables_only_primary_runtime_providers` with isolated SQLite state and in suite order.
+
+Run focused tests during development, then rerun the full suite.
+
+```sh
+python -m pytest -q tests/test_cli_adapters.py tests/test_cli_proxy*.py tests/test_router*.py tests/test_auto_tune.py
+python -m pytest -q
+```
+
+**Exit criteria** — Regression tests demonstrate each fix. Record the full-suite result and explain any remaining failures before starting policy changes.
+
+## Phase 2 — Subscription and quota awareness
+
+- [x] Trace existing quota sync, subscription fallback, provider eligibility and pricing through `src/quota_sync.py`, `src/router.py`, `src/scorer.py` and the CLI proxy.
+- [x] Rank eligible providers using remaining quota, reset time, expected quality, marginal cost and reliability. Define behavior for stale or missing quota and expose the reason in decision explanations.
+- [x] Test fresh, stale, exhausted and reset quotas with a fixed clock. Verify disabled providers, fallback-only controls, budgets and continuation affinity remain enforced. With the feature off, route choices should match baseline.
+
+## Phase 3 — Complexity and escalation
+
+- [ ] Compare core, CLI and gateway classifiers and existing gateway escalation. Define a shared complexity signal where the inputs support it. Include examples ranging from typo correction to concurrency debugging and architecture design.
+- [ ] Evaluate repeated failed attempts, tool failures and explicit user corrections as escalation signals. Preserve context and respect provider-bound continuations. Bound retries, total elapsed time and incremental spend. Avoid replaying side-effecting tool calls.
+- [ ] Test simple and complex prompts within the same category, false escalation cases, retry exhaustion and pinned sessions. Compare routing quality, cost and latency against baseline before enabling changes.
+
+## Phase 4 — Policy replay and regression checks
+
+- [ ] Build on dry runs, stored explanations, `scripts/golden_route_eval.py` and `tests/golden_route_set.json`. Replay identical sanitized inputs against current and candidate policies using fixed catalog and health snapshots.
+- [ ] Report route changes by task, estimated cost, latency, quality and fallback rate where data supports them. Separate observations from estimates and mark unavailable outcomes. Historical requests alone cannot establish how an untried model would have performed.
+- [ ] Verify deterministic results and no writes to production decisions, pins, feedback or health. Add automated comparisons for catalog, benchmark and scoring changes. Document thresholds before enforcing them.
+
+## Phase 5 — Unified dashboard
+
+- [ ] Extend the existing gateway dashboard to cover core and CLI traffic. Show provider health, cooldowns, quota, model distribution, task performance, cost estimates and fallback chains.
+- [ ] Add searchable decision history with caller scoping and redaction. Define the baseline used for savings estimates.
+- [ ] Verify aggregate totals against fixture records and test cross-caller isolation, empty data and stale metrics.
+
+## Phase 6 — Shared infrastructure and request deadlines
+
+- [ ] Map common eligibility, health, fallback and explanation logic across the core router, CLI proxy and gateway. Preserve protocol-specific streaming, authentication and continuation behavior.
+- [ ] Apply a monotonic end-to-end deadline across fallback attempts. Pass only the remaining time to each attempt and define how the deadline interacts with active streams.
+- [ ] Use slow mock upstreams to verify bounded total latency and no replay after commitment. Run cross-path contract tests before extracting shared code.
+
+## Handoff after each phase
+
+Record changed files, commands and results, unresolved risks, and any feature flags or rollback steps. Distinguish local mock coverage from live provider verification. Keep the checklist current so the next agent can resume from the first unfinished item.
+
+### Phase 1 handoff (2026-12-21)
+
+- **Scope completed:** Reliability fixes and test stabilization only. Phases 2–6 were not started and no routing policy or feature flag changes were introduced.
+- **Root causes found:**
+  - `CliProxy._apply` mutated `config`, `providers`, and `routes` before validating numeric pin/timeout/threshold settings or YAML mapping structure.
+  - `convert_response` (and `convert_stream`) assumed well-formed `choices[0].message` / `content` shapes instead of raising `UnsupportedConversion`.
+  - SQLite cooldown comparisons in `src/db.py`, `src/cooldowns.py`, and `src/schema.sql` compared ISO timestamps containing `T` or offsets against `datetime('now')` / ISO text; `src/health.py::_parse_iso8601` did not normalize naive or offset-bearing timestamps to UTC.
+  - `tests/conftest.py` imported `src.correction_memory` before test files set `NEXUS_ROUTER_STATE_ROOT`, leaking the host registry at `~/.local/state/nexus-router` into tests. Additionally, `test_classify_with_model_falls_back_to_openclaw_cli` did not mock `_prepare_openclaw_profile` (causing `shutil.copytree` over `~/.openclaw`), `tests/test_auto_tune.py` invoked scripts via shebang instead of `sys.executable`, and several tests used `importlib.reload(paths); importlib.reload(db)` which leaked temp `db.DB_PATH` across the suite.
+- **Changed files:**
+  - Source: `src/cli_proxy.py`, `src/cli_adapters.py`, `src/db.py`, `src/health.py`, `src/cooldowns.py`, `src/schema.sql`
+  - Tests: `tests/conftest.py`, `tests/test_cli_adapters.py`, `tests/test_cli_proxy_v2.py`, `tests/test_health_updater.py`, `tests/test_router.py`, `tests/test_router_v2.py`, `tests/test_auto_tune.py`, `tests/test_export_classifier_training_data.py`, `tests/test_cost_decision_logging.py`
+  - Docs: `docs/router-improvement-plan.md`
+- **Verification commands and results:** (from repo root with `source .venv/bin/activate`)
+  - `python -m pytest -q tests/test_export_classifier_training_data.py tests/test_cost_decision_logging.py tests/test_router.py::test_router_applies_activated_fitted_weight_artifact` -> `7 passed in 0.31s`
+  - `python -m pytest -q tests/test_cli_adapters.py tests/test_cli_proxy*.py tests/test_router*.py tests/test_health_updater.py tests/test_auto_tune.py` -> `202 passed in 78.95s`
+  - `python -m pytest -q tests/test_router.py::test_provider_table_seed_enables_only_primary_runtime_providers` -> `1 passed in 0.12s`
+  - `python -m pytest -q` -> `490 passed in 133.65s`
+- **Coverage boundary:** All checks ran locally against mock upstreams, isolated SQLite databases, and synthetic or committed fixtures. Live providers were not tested.
+- **Feature flags / rollback:** None added. Roll back by reverting the Phase 1 diff on the listed files.
+- **Unresolved risks:** None blocking Phase 1. Ready to resume at Phase 2 (Subscription and quota awareness).
+
+### Phase 2 handoff (2026-12-22)
+
+- **Scope completed:** Opt-in subscription and quota-aware ranking across `quota_sync`, `health`, `pricing`, `scorer`, `router`, and `cli_proxy`. Default behavior is unchanged when disabled. Phases 3–6 were not started.
+- **Changed / added files:**
+  - New: `src/quota_policy.py`, `tests/test_quota_awareness.py`
+  - Source: `src/types.py`, `src/schema.sql`, `src/db.py`, `src/health.py`, `src/quota_sync.py`, `src/pricing.py`, `src/scorer.py`, `src/router.py`, `src/cli_proxy.py`
+  - Policy: `policies/routing.yaml` (`scoring.quota_awareness.enabled: false`)
+  - Tests: `tests/test_quota_sync.py`, `tests/test_quota_awareness.py`
+  - Docs: `docs/router-improvement-plan.md`
+- **Behavior summary:**
+  - Added `quota_reset_at` and `quota_updated_at` columns (with compat migrations before insert in `upsert_provider_health_state`), plus `allow_primary` / `allow_fallback` on `ProviderHealth` and `quota_explanation` on `ModelScore`.
+  - `src/pricing.py::marginal_cost_score` returns `1.0` (`subscription`, `$0`) for subscription providers, a saturating tariff score for priced models, and a clamped proxy fallback otherwise.
+  - `src/quota_policy.py` classifies quota as `reset`, `missing`, `exhausted`, `stale`, or `fresh` (with reset-soon boost and far-reset conservation penalty), combines quality, quota, marginal cost, and reliability, and emits structured reasons into `decision.reason`, `decision.explain["quota_awareness"]`, and CLI proxy `applied_order[*]["quota"]`.
+  - Enforced `allow_primary` / `allow_fallback` in both `scorer.py` / `router.py` and `cli_proxy.py` (including keeping disabled providers behind enabled primary-eligible targets in `_ordered_with_meta`).
+- **Verification commands and results:** (from repo root with `source .venv/bin/activate`)
+  - `python -m pytest -q tests/test_quota_sync.py tests/test_quota_awareness.py tests/test_cli_proxy*.py tests/test_router*.py tests/test_health_updater.py tests/test_gateway_budget.py tests/test_gateway.py` -> `211 passed in 109.21s`
+  - `python -m pytest -q` -> `500 passed in 134.79s`
+- **Coverage boundary:** Local mock upstreams, isolated SQLite databases, fixed clocks, and synthetic registries only. Live providers were not tested.
+- **Feature flags / rollback:** Off by default via `scoring.quota_awareness.enabled: false`, `cli_proxy.quota_awareness.enabled` (unset/false), and `NEXUS_ROUTER_QUOTA_AWARENESS=0`. Roll back by keeping those flags false or reverting the Phase 2 diff.
+- **Unresolved risks:** Reset-window recovery requires upstream quota collectors to populate `quota_reset_at` / `reset_at` in snapshots. No live redeploy or commit performed yet. Ready to resume at Phase 3 (Complexity and escalation).

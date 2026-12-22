@@ -181,6 +181,7 @@ class Router:
         if allowed:
             live_registry = [m for m in live_registry if m.get("provider") in allowed]
 
+        quota_awareness_cfg = (routing.get("scoring") or {}).get("quota_awareness") or None
         scored = score_models(
             classifier=effective_classifier,
             models=live_registry,
@@ -193,6 +194,7 @@ class Router:
             route_mode=normalized_route_mode,
             free_only=(free_only or normalized_route_mode == "free"),
             cooling_models=cooling_models(effective_classifier.task_type),
+            quota_awareness=quota_awareness_cfg,
         )
 
         eligible = [s for s in scored if not s.excluded]
@@ -204,14 +206,26 @@ class Router:
                 "Check auth, quota, and model registry."
             )
 
+        primary_eligible = [
+            s for s in eligible if getattr(provider_health.get(s.provider), "allow_primary", True)
+        ]
+        if not primary_eligible:
+            raise RuntimeError(
+                f"No eligible primary models for task_type={classifier.task_type!r}. "
+                "Check provider controls, auth, quota, and model registry."
+            )
+
         primary, bandit_mechanisms, bandit_reason = _select_primary_with_bandit(
-            eligible_scores=eligible,
+            eligible_scores=primary_eligible,
             learned_stats=learned_stats,
             route_mode=normalized_route_mode,
             provenance_mode=mode,
             routing_config=routing,
         )
-        ranked_for_fallbacks = [primary] + [s for s in eligible if s.model_id != primary.model_id]
+        ranked_for_fallbacks = [primary] + [
+            s for s in eligible
+            if s.model_id != primary.model_id and getattr(provider_health.get(s.provider), "allow_fallback", True)
+        ]
         fallbacks = _build_fallback_chain(ranked_for_fallbacks, primary_provider=primary.provider, limit=5)
 
         mechanisms = list(primary.score_mechanisms or [])
@@ -220,6 +234,17 @@ class Router:
             mechanisms.append("confidence_gate")
 
         reason = _build_reason(primary, classifier, effective_classifier, pre_signals)
+        if primary.quota_explanation:
+            qa = primary.quota_explanation
+            remaining_note = (
+                f", remaining={qa['remaining_ratio']:.0%}"
+                if qa.get("remaining_ratio") is not None
+                else ""
+            )
+            reason.append(
+                f"quota awareness: {primary.provider} status={qa['status']} "
+                f"({qa['reason']}, cost={qa['cost_source']}{remaining_note})"
+            )
         if correction:
             reason.append(
                 f"correction memory: {correction['from_task']} -> {correction['task_type']} "
@@ -268,6 +293,12 @@ class Router:
             decision, ranked_for_fallbacks, excluded, classifier, classifier_source,
             normalized_route_mode, sorted(allowed),
         )
+        if primary.quota_explanation:
+            decision.explain["quota_awareness"] = {
+                "enabled": True,
+                "selected_provider": primary.provider,
+                **primary.quota_explanation,
+            }
         if correction:
             decision.explain["rules_triggered"].append("correction_memory")
             decision.explain["classifier"]["correction_memory"] = correction
@@ -551,6 +582,7 @@ def _build_explain(decision, ranked, excluded, classifier, classifier_source, ro
                     "dimension": s.benchmark_dimension,
                     "source": s.benchmark_source,
                 } if s.benchmark_score is not None else None,
+                **({"quota": s.quota_explanation} if s.quota_explanation is not None else {}),
             }
             for s in ranked[:5]
         ],

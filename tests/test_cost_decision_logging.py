@@ -13,13 +13,10 @@ sys.path.insert(0, str(ROOT))
 
 
 def test_update_outcome_records_tokens_and_estimated_cost(tmp_path, monkeypatch):
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "router.sqlite"))
-
-    import src.paths as paths
     import src.db as db
 
-    importlib.reload(paths)
-    importlib.reload(db)
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "router.sqlite")
+    monkeypatch.setattr(db, "REGISTRY_FILE", tmp_path / "models.json")
 
     db.ensure_schema()
     conn = db._connect()
@@ -135,14 +132,11 @@ def test_weekly_spend_summary_aggregates_by_task(tmp_path):
 
 
 def test_write_decision_persists_mechanisms_and_score_breakdown(tmp_path, monkeypatch):
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "router.sqlite"))
-
-    import src.paths as paths
     import src.db as db
     from src.types import ClassifierOutput, ModelScore, PreSignals, ProviderHealth, RoutingDecision
 
-    importlib.reload(paths)
-    importlib.reload(db)
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "router.sqlite")
+    monkeypatch.setattr(db, "REGISTRY_FILE", tmp_path / "models.json")
 
     db.ensure_schema()
 

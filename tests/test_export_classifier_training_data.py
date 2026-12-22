@@ -10,15 +10,11 @@ sys.path.insert(0, str(ROOT))
 
 
 def test_export_includes_only_completed_outcomes(tmp_path, monkeypatch):
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "router.sqlite"))
-
-    import src.paths as paths
     import src.db as db
     import scripts.export_classifier_training_data as exporter
 
-    importlib.reload(paths)
-    importlib.reload(db)
-    importlib.reload(exporter)
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "router.sqlite")
+    monkeypatch.setattr(db, "REGISTRY_FILE", tmp_path / "models.json")
 
     db.ensure_schema()
     conn = db._connect()
@@ -57,15 +53,11 @@ def test_export_includes_only_completed_outcomes(tmp_path, monkeypatch):
 
 
 def test_export_verified_only_recovers_corrections_and_dedupes(tmp_path, monkeypatch):
-    monkeypatch.setenv("NEXUS_ROUTER_DB_PATH", str(tmp_path / "router.sqlite"))
-
-    import src.paths as paths
     import src.db as db
     import scripts.export_classifier_training_data as exporter
 
-    importlib.reload(paths)
-    importlib.reload(db)
-    importlib.reload(exporter)
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "router.sqlite")
+    monkeypatch.setattr(db, "REGISTRY_FILE", tmp_path / "models.json")
 
     db.ensure_schema()
     conn = db._connect()

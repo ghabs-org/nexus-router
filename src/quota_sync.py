@@ -27,6 +27,7 @@ Each snapshot can include:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import sys
 from pathlib import Path
@@ -67,6 +68,19 @@ def _derive_quota_state(snapshot: dict[str, Any]) -> Optional[str]:
     return "healthy"
 
 
+def _validate_optional_iso(value: Any, field: str) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be an ISO-8601 timestamp string")
+    raw = value.strip()
+    try:
+        datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"{field} must be a valid ISO-8601 timestamp: {raw}") from exc
+    return raw
+
+
 def sync_provider_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     provider = str(snapshot.get("provider", "")).strip()
     if not provider:
@@ -75,6 +89,8 @@ def sync_provider_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     auth_status = str(snapshot.get("auth", "unknown") or "unknown").strip().lower()
     quota_state = _derive_quota_state(snapshot)
     quota_remaining_ratio = snapshot.get("quota_remaining_ratio")
+    quota_reset_at = _validate_optional_iso(snapshot.get("quota_reset_at") or snapshot.get("reset_at"), "quota_reset_at")
+    quota_updated_at = _validate_optional_iso(snapshot.get("quota_updated_at") or snapshot.get("observed_at"), "quota_updated_at")
     latency_ms = snapshot.get("latency_ms")
     http_status = snapshot.get("http_status")
     error_type = snapshot.get("error_type")
@@ -94,6 +110,8 @@ def sync_provider_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         latency_ms=int(latency_ms) if latency_ms is not None else None,
         http_status=int(http_status) if http_status is not None else None,
         quota_remaining_ratio=quota_remaining_ratio,
+        quota_reset_at=quota_reset_at,
+        quota_updated_at=quota_updated_at,
     )
 
     log_provider_observation(
@@ -111,6 +129,8 @@ def sync_provider_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         "auth": auth_status,
         "quota": quota_state or "unknown",
         "quota_remaining_ratio": quota_remaining_ratio,
+        "quota_reset_at": quota_reset_at,
+        "quota_updated_at": quota_updated_at,
         "latency_ms": latency_ms,
         "http_status": http_status,
         "error_type": error_type,

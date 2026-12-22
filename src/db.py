@@ -210,6 +210,8 @@ def _ensure_providers_compat(conn: sqlite3.Connection) -> None:
           auth_status                TEXT DEFAULT 'unknown',
           quota_status               TEXT DEFAULT 'unknown',
           quota_remaining_ratio      REAL,
+          quota_reset_at             TEXT,
+          quota_updated_at           TEXT,
           recent_error_rate          REAL DEFAULT 0,
           rate_limit_risk            REAL DEFAULT 0,
           consecutive_rate_limits    INTEGER DEFAULT 0,
@@ -242,6 +244,8 @@ def _ensure_providers_compat(conn: sqlite3.Connection) -> None:
         "auth_status": "TEXT DEFAULT 'unknown'",
         "quota_status": "TEXT DEFAULT 'unknown'",
         "quota_remaining_ratio": "REAL",
+        "quota_reset_at": "TEXT",
+        "quota_updated_at": "TEXT",
         "recent_error_rate": "REAL DEFAULT 0",
         "rate_limit_risk": "REAL DEFAULT 0",
         "consecutive_rate_limits": "INTEGER DEFAULT 0",
@@ -295,6 +299,8 @@ def _seed_known_providers(conn: sqlite3.Connection) -> None:
           auth_status = COALESCE((SELECT auth FROM provider_health_state phs WHERE phs.provider = providers.provider), auth_status, 'unknown'),
           quota_status = COALESCE((SELECT quota FROM provider_health_state phs WHERE phs.provider = providers.provider), quota_status, 'unknown'),
           quota_remaining_ratio = COALESCE((SELECT quota_remaining_ratio FROM provider_health_state phs WHERE phs.provider = providers.provider), quota_remaining_ratio),
+          quota_reset_at = COALESCE((SELECT quota_reset_at FROM provider_health_state phs WHERE phs.provider = providers.provider), quota_reset_at),
+          quota_updated_at = COALESCE((SELECT quota_updated_at FROM provider_health_state phs WHERE phs.provider = providers.provider), quota_updated_at),
           recent_error_rate = COALESCE((SELECT recent_error_rate FROM provider_health_state phs WHERE phs.provider = providers.provider), recent_error_rate, 0),
           rate_limit_risk = COALESCE((SELECT rate_limit_risk FROM provider_health_state phs WHERE phs.provider = providers.provider), rate_limit_risk, 0),
           consecutive_rate_limits = COALESCE((SELECT consecutive_rate_limits FROM provider_health_state phs WHERE phs.provider = providers.provider), consecutive_rate_limits, 0),
@@ -312,13 +318,14 @@ def _seed_known_providers(conn: sqlite3.Connection) -> None:
         """
         UPDATE providers
         SET health_status = CASE
-          WHEN cooldown_until IS NOT NULL AND cooldown_until > datetime('now') THEN 'cooldown'
+          WHEN cooldown_until IS NOT NULL AND julianday(cooldown_until) > julianday(?) THEN 'cooldown'
           WHEN health_score IS NULL THEN 'unknown'
           WHEN health_score >= 0.80 THEN 'healthy'
           WHEN health_score >= 0.40 THEN 'degraded'
           ELSE 'unhealthy'
         END
-        """
+        """,
+        (now,),
     )
     conn.execute(
         """
@@ -980,19 +987,22 @@ def load_providers(providers: Optional[list[str]] = None) -> dict[str, dict[str,
 def upsert_provider_health_state(provider: str, state: dict[str, Any]) -> None:
     conn = _connect()
     try:
+        _ensure_provider_health_state_compat(conn)
         conn.execute(
             """
             INSERT INTO provider_health_state (
-              provider, auth, quota, quota_remaining_ratio,
+              provider, auth, quota, quota_remaining_ratio, quota_reset_at, quota_updated_at,
               recent_error_rate, rate_limit_risk, consecutive_rate_limits,
               rate_limit_cooldown_until, latency_ms_p50, latency_updated_at, last_failure_at,
               last_check_at, health_score
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(provider)
             DO UPDATE SET
               auth=excluded.auth,
               quota=excluded.quota,
               quota_remaining_ratio=excluded.quota_remaining_ratio,
+              quota_reset_at=excluded.quota_reset_at,
+              quota_updated_at=excluded.quota_updated_at,
               recent_error_rate=excluded.recent_error_rate,
               rate_limit_risk=excluded.rate_limit_risk,
               consecutive_rate_limits=excluded.consecutive_rate_limits,
@@ -1008,6 +1018,8 @@ def upsert_provider_health_state(provider: str, state: dict[str, Any]) -> None:
                 state.get("auth", "unknown"),
                 state.get("quota", "unknown"),
                 state.get("quota_remaining_ratio"),
+                state.get("quota_reset_at"),
+                state.get("quota_updated_at"),
                 state.get("recent_error_rate", 0.0),
                 state.get("rate_limit_risk", 0.0),
                 state.get("consecutive_rate_limits", 0),
@@ -1037,11 +1049,12 @@ def upsert_provider_health_state(provider: str, state: dict[str, Any]) -> None:
             UPDATE providers
             SET
               health_score=?, auth_status=?, quota_status=?, quota_remaining_ratio=?,
+              quota_reset_at=?, quota_updated_at=?,
               recent_error_rate=?, rate_limit_risk=?, consecutive_rate_limits=?,
               cooldown_until=?, latency_ms_p50=?, latency_updated_at=?,
               last_failure_at=?, last_check_at=?, updated_at=?,
               health_status = CASE
-                WHEN ? IS NOT NULL AND ? > datetime('now') THEN 'cooldown'
+                WHEN ? IS NOT NULL AND julianday(?) > julianday(?) THEN 'cooldown'
                 WHEN ? IS NULL THEN 'unknown'
                 WHEN ? >= 0.80 THEN 'healthy'
                 WHEN ? >= 0.40 THEN 'degraded'
@@ -1051,10 +1064,11 @@ def upsert_provider_health_state(provider: str, state: dict[str, Any]) -> None:
             """,
             (
                 state.get("health_score", 1.0), state.get("auth", "unknown"), state.get("quota", "unknown"),
-                state.get("quota_remaining_ratio"), state.get("recent_error_rate", 0.0), state.get("rate_limit_risk", 0.0),
+                state.get("quota_remaining_ratio"), state.get("quota_reset_at"), state.get("quota_updated_at"),
+                state.get("recent_error_rate", 0.0), state.get("rate_limit_risk", 0.0),
                 state.get("consecutive_rate_limits", 0), state.get("rate_limit_cooldown_until"), state.get("latency_ms_p50"),
                 state.get("latency_updated_at"), state.get("last_failure_at"), state.get("last_check_at"), now,
-                state.get("rate_limit_cooldown_until"), state.get("rate_limit_cooldown_until"),
+                state.get("rate_limit_cooldown_until"), state.get("rate_limit_cooldown_until"), now,
                 state.get("health_score"), state.get("health_score", 1.0), state.get("health_score", 1.0), provider,
             ),
         )
@@ -1069,6 +1083,8 @@ def _ensure_provider_health_state_compat(conn: sqlite3.Connection) -> None:
         return
     expected = {
         "latency_updated_at": "TEXT",
+        "quota_reset_at": "TEXT",
+        "quota_updated_at": "TEXT",
     }
     for column, column_type in expected.items():
         if column not in columns:

@@ -52,3 +52,34 @@ def test_sync_provider_snapshot_preserves_quota_ratio_and_logs(monkeypatch):
     assert calls["record"]["quota_state"] == "low"
     assert calls["log"]["quota_state"] == "low"
     assert calls["log"]["note"] == "collector:test"
+
+
+def test_sync_provider_snapshot_persists_reset_and_updated_timestamps(tmp_path, monkeypatch):
+    from src import db, health
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "router.sqlite")
+    monkeypatch.setattr(db, "REGISTRY_FILE", tmp_path / "models.json")
+    db.ensure_schema()
+
+    result = quota_sync.sync_provider_snapshot({
+        "provider": "openai-codex",
+        "auth": "ok",
+        "quota_remaining_ratio": 0.42,
+        "reset_at": "2026-12-22T00:00:00+00:00",
+        "observed_at": "2026-12-21T12:00:00+00:00",
+    })
+    assert result["quota_reset_at"] == "2026-12-22T00:00:00+00:00"
+    assert result["quota_updated_at"] == "2026-12-21T12:00:00+00:00"
+
+    loaded = health.load_provider_health(["openai-codex"])["openai-codex"]
+    assert loaded.quota_reset_at == "2026-12-22T00:00:00+00:00"
+    assert loaded.quota_updated_at == "2026-12-21T12:00:00+00:00"
+
+
+def test_sync_provider_snapshot_rejects_invalid_reset_timestamp():
+    with pytest.raises(ValueError, match="quota_reset_at"):
+        quota_sync.sync_provider_snapshot({
+            "provider": "openai-codex",
+            "auth": "ok",
+            "quota_reset_at": "not-a-timestamp",
+        })

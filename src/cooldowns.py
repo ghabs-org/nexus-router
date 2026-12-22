@@ -77,13 +77,13 @@ def record_success(model: str, scope: str) -> None:
 
 def active(scope: str | None = None) -> list[dict]:
     """Cooldowns still in force, optionally for one scope."""
-    sql = "SELECT model, scope, cooldown_until FROM model_cooldowns WHERE cooldown_until > ?"
+    sql = "SELECT model, scope, cooldown_until FROM model_cooldowns WHERE cooldown_until IS NOT NULL AND julianday(cooldown_until) > julianday(?)"
     args: tuple = (_now().isoformat(),)
     if scope is not None:
         sql, args = sql + " AND scope=?", args + (scope,)
     try:
         with closing(db._connect()) as conn:
-            return [dict(row) for row in conn.execute(sql + " ORDER BY cooldown_until", args)]
+            return [dict(row) for row in conn.execute(sql + " ORDER BY julianday(cooldown_until)", args)]
     except sqlite3.OperationalError:  # schema not created yet: nothing is cooling
         return []
 
