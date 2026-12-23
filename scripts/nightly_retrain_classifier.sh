@@ -67,21 +67,7 @@ $PYTHON_BIN scripts/export_classifier_training_data.py \
 
 cp "$DATA_DIR/split_summary.json" "$SPLIT_SUMMARY"
 
-TOTAL_VERIFIED="$("$PYTHON_BIN" -c "import json; print(json.load(open('$SPLIT_SUMMARY'))['total_verified'])")"
-PREV_VERIFIED=0
-if [[ -f "$STAMP_DIR/last_verified_count.txt" ]]; then
-  PREV_VERIFIED="$(cat "$STAMP_DIR/last_verified_count.txt" 2>/dev/null || echo 0)"
-fi
-DELTA_VERIFIED=$(( TOTAL_VERIFIED - PREV_VERIFIED ))
-echo "[nightly-retrain] verified_records=$TOTAL_VERIFIED prev_verified=$PREV_VERIFIED delta=$DELTA_VERIFIED min_new=$MIN_NEW_VERIFIED"
-
-if [[ "$DRY_RUN" != 1 && "$FORCE" != 1 && -f "$STAMP_DIR/last_success_utc.txt" && -f "$STAMP_DIR/last_verified_count.txt" ]]; then
-  if (( DELTA_VERIFIED < MIN_NEW_VERIFIED )); then
-    echo "[nightly-retrain] skipping train: only $DELTA_VERIFIED new verified samples (< $MIN_NEW_VERIFIED); pass --force to override"
-    exit 0
-  fi
-fi
-
+# Cheap, and useful even when there is too little new feedback to train on.
 SCORER_CANDIDATE="$SCORER_DIR/fitted_weights.candidate.json"
 SCORER_ACTIVE="$SCORER_DIR/fitted_weights.active.json"
 if ! $PYTHON_BIN scripts/fit_scoring_weights.py \
@@ -90,6 +76,26 @@ if ! $PYTHON_BIN scripts/fit_scoring_weights.py \
   --min-samples-per-task 40 \
   --activate-on-golden-pass; then
   echo "[nightly-retrain] WARN: fit_scoring_weights exited non-zero; continuing classifier pipeline"
+fi
+
+TOTAL_VERIFIED="$("$PYTHON_BIN" -c "import json; print(json.load(open('$SPLIT_SUMMARY'))['total_verified'])")"
+# Count from the last attempt, promoted or not: training again on the same feedback gives
+# the same blocked model.
+PREV_VERIFIED=0
+for stamp in last_verified_count.txt last_attempt_count.txt; do
+  count="$(cat "$STAMP_DIR/$stamp" 2>/dev/null || echo 0)"
+  if [[ "$count" =~ ^[0-9]+$ ]] && (( count > PREV_VERIFIED )); then
+    PREV_VERIFIED="$count"
+  fi
+done
+DELTA_VERIFIED=$(( TOTAL_VERIFIED - PREV_VERIFIED ))
+echo "[nightly-retrain] verified_records=$TOTAL_VERIFIED prev_verified=$PREV_VERIFIED delta=$DELTA_VERIFIED min_new=$MIN_NEW_VERIFIED"
+
+if [[ "$DRY_RUN" != 1 && "$FORCE" != 1 ]] && (( PREV_VERIFIED > 0 )); then
+  if (( DELTA_VERIFIED < MIN_NEW_VERIFIED )); then
+    echo "[nightly-retrain] skipping train: only $DELTA_VERIFIED new verified samples (< $MIN_NEW_VERIFIED); pass --force to override"
+    exit 0
+  fi
 fi
 
 if [[ "$DRY_RUN" == 1 ]]; then
@@ -155,6 +161,7 @@ if [[ "$EVAL_RC" == 0 ]]; then
   echo "$(date -u +%FT%TZ)" > "$STAMP_DIR/last_success_utc.txt"
   echo "$TOTAL_VERIFIED" > "$STAMP_DIR/last_verified_count.txt"
 elif [[ "$EVAL_RC" == 2 ]]; then
+  echo "$TOTAL_VERIFIED" > "$STAMP_DIR/last_attempt_count.txt"
   echo "[nightly-retrain] promotion blocked by eval gate; live model unchanged"
   rm -rf "$CANDIDATE_ONNX"
 else
