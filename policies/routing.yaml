@@ -85,9 +85,9 @@ scoring:
   quota_awareness:
     enabled: false
 
-  # Opt-in: a lighter model for short, plain messages. See docs/light-turns.md.
+  # A lighter model for short, plain messages; on since 2026-12-23. See docs/light-turns.md.
   light_turns:
-    enabled: false
+    enabled: true
     max_chars: 40
     models: [openai/gpt-6.2-sol]
 
