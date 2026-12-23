@@ -6,10 +6,11 @@ services:
     image: nexus-router:latest
     container_name: nexus-router-1
     restart: unless-stopped
-    # Equal limits forbid swap. A swapped-out classifier took 43 s to answer after an idle
-    # period; callers wait 3 s.
+    # Almost no swap (1 MB). A swapped-out classifier took 43 s to answer after an idle
+    # period; callers wait 3 s. Equal limits would forbid swap only until the next
+    # `systemctl daemon-reload`: Docker does not pass a swap limit of 0 on to systemd.
     mem_limit: 1600m
-    memswap_limit: 1600m
+    memswap_limit: 1601m
     ports:
       - "127.0.0.1:7771:7771"
     volumes:

@@ -85,7 +85,7 @@ Measured on 2026-12-23 with the 109 held-out messages, 2 cores:
 | Memory | 648 MB | 391 MB |
 | Median CPU per message | 241 ms | 125 ms |
 
-The router container may not swap (`mem_limit` equals `memswap_limit`): with a third of it swapped
+The router container may swap only 1 MB (`memswap_limit` is 1 MB above `mem_limit`): with a third of it swapped
 out, the first message after an idle period took 43 seconds.
 
 Expected production usage later:

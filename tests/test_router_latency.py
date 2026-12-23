@@ -39,10 +39,11 @@ def test_provider_status_still_reports_the_latest_success_and_error(monkeypatch,
     assert (row["last_success_at"][11:13], row["last_error_type"], row["last_error_message"]) == ("04", "auth", "key")
 
 
-def test_the_router_container_may_not_swap():
+def test_the_router_container_keeps_a_swap_limit_of_one_megabyte():
     yaml = pytest.importorskip("yaml")
     service = yaml.safe_load((ROOT / "deploy/docker-compose.yml").read_text())["services"]["nexus-router"]
-    assert service["mem_limit"] == service["memswap_limit"]
+    memory, with_swap = (int(service[key].removesuffix("m")) for key in ("mem_limit", "memswap_limit"))
+    assert with_swap - memory == 1  # 0 is lost when systemd reloads
 
 
 def test_a_compact_classifier_answers_alike_and_can_be_compacted_twice(tmp_path):
