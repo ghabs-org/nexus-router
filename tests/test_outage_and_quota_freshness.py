@@ -104,6 +104,7 @@ def test_benchmarks_that_stop_updating_are_reported(store):
         with db._connect() as conn:
             conn.execute("DELETE FROM benchmark_model_scores")
             conn.execute("INSERT INTO benchmark_model_scores (model_id, source, updated_at) VALUES ('a/x', 'artificialanalysis', ?), "
-                         "('b/x', 'inherited:a/x', ?)", ((NOW - timedelta(days=days)).strftime("%Y-%m-%d"), NOW.strftime("%Y-%m-%d")))
+                         "('b/x', 'inherited:a/x', ?), ('c/x', 'artificialanalysis+livebench', ?)",
+                         ((NOW - timedelta(days=days)).strftime("%Y-%m-%d"), *[NOW.strftime("%Y-%m-%d")] * 2))
         return any("benchmark scores were last updated" in w for w in diagnostics.collect()["warnings"])
     assert warned(10) and not warned(1)

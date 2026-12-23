@@ -144,11 +144,13 @@ def _openclaw_plugin(now: datetime) -> dict:
 
 
 def _benchmarks_measured():
-    """Newest day the main benchmark source scored a model, or None."""
+    """Newest day the main benchmark source scored a model, or None.
+
+    Rows shared with another source are left out: that source renews their date too.
+    """
     db.ensure_schema()
     with db._connect() as conn:
-        row = conn.execute("SELECT MAX(updated_at) FROM benchmark_model_scores WHERE source LIKE '%artificialanalysis%' "
-                           "AND source NOT LIKE 'inherited:%'").fetchone()
+        row = conn.execute("SELECT MAX(updated_at) FROM benchmark_model_scores WHERE source = 'artificialanalysis'").fetchone()
     return _parse(f"{row[0]}T00:00:00+00:00") if row and row[0] else None
 
 
