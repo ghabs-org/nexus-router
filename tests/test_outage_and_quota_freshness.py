@@ -88,3 +88,12 @@ def test_sync_wrapper_skips_a_python_without_yaml(tmp_path):
     if "no python3 with PyYAML" in run.stderr:
         pytest.skip("the system python has no PyYAML here")
     assert run.returncode == 0, run.stderr
+
+
+def test_sync_says_when_it_skips_an_old_snapshot(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from src import cli
+    monkeypatch.setattr(cli, "load_snapshots_from_path", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "sync_snapshots", lambda snapshots: [{"provider": "openai", "skipped": "not newer than the last snapshot"}])
+    cli.cmd_quota_sync(SimpleNamespace(input="-", skip_missing=False, json=False))
+    assert capsys.readouterr().out == "openai: skipped, not newer than the last snapshot\n"

@@ -87,6 +87,9 @@ def cmd_quota_sync(args):
         print(json.dumps({"synced": results}, indent=2))
     else:
         for row in results:
+            if row.get("skipped"):
+                print(f"{row['provider']}: skipped, {row['skipped']}")
+                continue
             ratio = row.get("quota_remaining_ratio")
             ratio_text = f"{ratio:.3f}" if isinstance(ratio, (int, float)) else "n/a"
             print(
