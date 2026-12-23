@@ -92,14 +92,8 @@ def test_record_observation_escalates_soft_ban_window_with_repeat_429s(monkeypat
     monkeypatch.setattr(health, "upsert_provider_health_state", lambda provider, payload: state.__setitem__(provider, {"provider": provider, **payload}))
 
     base = datetime(2026, 3, 31, 13, 0, tzinfo=timezone.utc)
-    moments = [
-        base,
-        base,
-        (base + timedelta(minutes=1)),
-        (base + timedelta(minutes=1)),
-    ]
-
-    monkeypatch.setattr(health, "_now_dt", lambda: moments.pop(0))
+    current = {"now": base}
+    monkeypatch.setattr(health, "_now_dt", lambda: current["now"])
 
     health.record_observation(
         provider="google-gemini-cli",
@@ -108,6 +102,7 @@ def test_record_observation_escalates_soft_ban_window_with_repeat_429s(monkeypat
         error_type="rate_limit",
         http_status=429,
     )
+    current["now"] = base + timedelta(minutes=1)
     health.record_observation(
         provider="google-gemini-cli",
         auth_status="unknown",
@@ -121,7 +116,7 @@ def test_record_observation_escalates_soft_ban_window_with_repeat_429s(monkeypat
     cooldown_until = datetime.fromisoformat(provider.rate_limit_cooldown_until)
 
     assert provider.consecutive_rate_limits == 2
-    assert cooldown_until == base + timedelta(minutes=15)
+    assert cooldown_until == base + timedelta(minutes=16)
 
 
 def test_record_observation_clears_rate_limit_soft_ban_after_success(monkeypatch):

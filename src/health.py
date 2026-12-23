@@ -15,6 +15,8 @@ AUTH_STATUSES_OK = {"ok"}
 AUTH_STATUSES_BLOCKED = {"expired", "missing"}
 QUOTA_BLOCKED = {"exhausted"}
 QUOTA_PENALIZED = {"low"}
+# A low or exhausted quota with no known reset time is believed this long.
+QUOTA_GUESS_TTL = timedelta(hours=24)
 RATE_LIMIT_SOFT_BAN_WINDOWS = {
     1: timedelta(minutes=5),
     2: timedelta(minutes=15),
@@ -71,6 +73,18 @@ def is_quota_window_reset(
         return False
     updated_dt = _parse_iso8601(quota_updated_at)
     return updated_dt is None or updated_dt < reset_dt
+
+
+def _quota_guess_expired(data: dict) -> bool:
+    """True for an old low or exhausted quota that nothing else would ever clear.
+
+    Providers without a quota feed learn about quota only from failures. A blocked provider
+    gets no turns, so without this it could never show that it works again.
+    """
+    if data.get("quota") not in QUOTA_BLOCKED | QUOTA_PENALIZED or data.get("quota_reset_at"):
+        return False
+    observed = _parse_iso8601(data.get("quota_updated_at") or data.get("last_failure_at") or data.get("last_check_at"))
+    return observed is not None and _now_dt() - observed > QUOTA_GUESS_TTL
 
 
 def _row_to_provider_health(pid: str, data: dict, control: Optional[dict] = None) -> ProviderHealth:
@@ -146,6 +160,8 @@ def load_provider_health(providers: Optional[list[str]] = None) -> dict[str, Pro
             )
             continue
 
+        if _quota_guess_expired(data):
+            data = {**data, "quota": "unknown", "quota_remaining_ratio": None}
         payload = {
             "auth": data.get("auth", "unknown"),
             "quota": data.get("quota", "unknown"),
@@ -299,11 +315,16 @@ def record_observation(
         "last_check_at": _now_iso(),
     }
 
+    if http_status == 429 and quota_state == "low" and quota_remaining_ratio is None:
+        # Callers report every rate limit as "low". That measures no quota, and the cooldown
+        # below handles it.
+        quota_state = None
+
     if quota_reset_at is not None:
         pdata["quota_reset_at"] = quota_reset_at
     if quota_updated_at is not None:
         pdata["quota_updated_at"] = quota_updated_at
-    elif quota_state is not None or quota_remaining_ratio is not None or http_status == 429:
+    elif quota_state is not None or quota_remaining_ratio is not None:
         pdata["quota_updated_at"] = pdata["last_check_at"]
 
     if quota_state is not None:
@@ -321,8 +342,11 @@ def record_observation(
                 pdata["quota"] = "healthy"
         except (TypeError, ValueError):
             pass
-    elif http_status == 429 and pdata.get("quota") == "low":
-        pdata["quota"] = "exhausted"
+    elif http_status == 429 and existing.get("quota") == "low" and existing.get("quota_remaining_ratio") is not None:
+        pdata.update(quota="exhausted", quota_updated_at=pdata["last_check_at"])
+    elif http_status is not None and http_status < 400 and quota_state is None and pdata["quota"] in QUOTA_BLOCKED:
+        # The provider just answered, so it is not used up.
+        pdata.update(quota="unknown", quota_remaining_ratio=None, quota_updated_at=pdata["last_check_at"])
 
     if error_type:
         pdata["last_failure_at"] = _now_iso()

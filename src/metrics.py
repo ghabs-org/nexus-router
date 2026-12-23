@@ -41,14 +41,14 @@ def prometheus_text() -> str:
         ({"task_type": r[0], "model": r[1]}, r[2]) for r in _rows(
             "SELECT task_type, selected_model, COUNT(*) FROM routing_decisions GROUP BY 1, 2")
     ])
-    metric("nexus_router_outcomes_total", "counter", "Recorded turn outcomes by model and success.", [
+    metric("nexus_router_outcomes_total", "counter", "Recorded turn outcomes by the model that ran.", [
         ({"model": r[0], "success": "true" if r[1] else "false"}, r[2]) for r in _rows(
-            "SELECT selected_model, outcome_success, COUNT(*) FROM routing_decisions "
+            f"SELECT {db.MODEL_THAT_RAN}, outcome_success, COUNT(*) FROM routing_decisions "
             "WHERE outcome_success IS NOT NULL GROUP BY 1, 2")
     ])
-    metric("nexus_router_estimated_cost_usd_total", "counter", "Estimated spend by model (see cost_source).", [
+    metric("nexus_router_estimated_cost_usd_total", "counter", "Estimated spend by the model that ran (see cost_source).", [
         ({"model": r[0]}, round(r[1] or 0.0, 6)) for r in _rows(
-            "SELECT selected_model, SUM(estimated_cost_usd) FROM routing_decisions "
+            f"SELECT {db.MODEL_THAT_RAN}, SUM(estimated_cost_usd) FROM routing_decisions "
             "WHERE estimated_cost_usd IS NOT NULL GROUP BY 1")
     ])
     metric("nexus_router_cli_turns_total", "counter", "CLI wire proxy turns by target and status.", [

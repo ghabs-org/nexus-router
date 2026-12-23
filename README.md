@@ -97,7 +97,8 @@ Before each attempt the proxy consults SQLite enablement, role controls, health,
 and cooldown. 429s use the existing escalating circuit; server errors/529s and
 transport timeouts open a 60-second DB cooldown. Expired transient circuits can
 be tried again, while disabled/auth-expired/quota-exhausted providers remain
-blocked. Failover is permitted before response headers are sent. A failure after
+blocked. An exhausted quota ends at its known reset time, after a successful answer, or
+after 24 hours when no reset time is known. A plain 429 only starts a cooldown. Failover is permitted before response headers are sent. A failure after
 streaming starts closes that response and records health without replaying text
 or tool calls against another provider. `cli_proxy.request_deadline_seconds` (off by
 default) limits the total time to the first answer bytes over all attempts; see

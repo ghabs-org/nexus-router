@@ -11,6 +11,7 @@ the table below.
 | Switched off | `db.provider_switched_off` | same | same |
 | May answer first, may be a fallback | `allow_primary`, `allow_fallback` | same | same |
 | Expired sign-in, spent quota, active provider cooldown | excluded | skipped | skipped |
+| Spent quota with no known reset time | believed for 24 hours | same | same |
 | Model cooldown | per task type | per call category | per call category |
 | Repeated failures over hours | blocked (`cooldowns.repeat_failures`) | not applied | not applied |
 | Minimum health | 0.30, and a low score ranks lower | `min_health_score` (0.8) | `min_health_score` (0.8) |

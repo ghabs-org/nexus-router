@@ -166,3 +166,18 @@ def test_score_models_falls_back_to_static_when_fitted_samples_thin():
 
     assert eligible[0].model_id == "p/high-fit"
     assert "static_weights" in eligible[0].score_mechanisms
+
+
+def test_fit_ignores_turns_that_another_model_answered(monkeypatch, tmp_path):
+    from scripts import fit_scoring_weights
+    from src import db
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "router.sqlite")
+    monkeypatch.setattr(fit_scoring_weights, "_connect", db._connect)
+    db.ensure_schema()
+    with db._connect() as conn:
+        for ident, used, ran in [("own", 0, None), ("same", 1, "lab/a"), ("unnamed", 1, None), ("other", 1, "lab/b")]:
+            conn.execute("INSERT INTO routing_decisions (id, created_at, task_type, selected_model, selected_provider, "
+                         "outcome_success, fallback_used, fallback_model, selected_component_scores) "
+                         "VALUES (?, '2026-12-01', ?, 'lab/a', 'lab', 1, ?, ?, '{}')", (ident, ident, used, ran))
+    assert {row["task_type"] for row in fit_scoring_weights._fetch_rows(False)} == {"own", "same", "unnamed"}

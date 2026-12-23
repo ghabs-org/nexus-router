@@ -18,6 +18,19 @@ models:
     long_context: {above_input_tokens: 100000, input_per_mtok: 0.50, output_per_mtok: 2.50}
 
   # OpenAI API (long-context rates apply above 272K input tokens)
+  # gpt-6.2 and gpt-6.3 checked 2026-12-23.
+  "openai/gpt-6.3-astra":
+    input_per_mtok: 8.0
+    output_per_mtok: 40.0
+    long_context: {above_input_tokens: 272000, input_per_mtok: 16.0, output_per_mtok: 60.0}
+  "openai/gpt-6.2-astra":
+    input_per_mtok: 8.0
+    output_per_mtok: 40.0
+    long_context: {above_input_tokens: 272000, input_per_mtok: 16.0, output_per_mtok: 60.0}
+  "openai/gpt-6.2-sol":
+    input_per_mtok: 2.0
+    output_per_mtok: 10.0
+    long_context: {above_input_tokens: 272000, input_per_mtok: 4.0, output_per_mtok: 15.0}
   "openai/gpt-6.1-sol":
     input_per_mtok: 2.0
     output_per_mtok: 10.0
@@ -56,6 +69,7 @@ subscription_providers:
   - subscription
   - cli-proxy
   - openai-codex
+  - openai  # OpenClaw signs in with a ChatGPT login; remove this if it moves to an API key
   - github-copilot
   - google-antigravity
   - google-gemini-cli

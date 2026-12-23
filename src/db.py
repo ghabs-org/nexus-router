@@ -1271,17 +1271,22 @@ def load_recent_decisions(
         conn.close()
 
 
+# The model a turn's outcome and cost belong to. Older plugins send a bare fallback name.
+MODEL_THAT_RAN = ("CASE WHEN fallback_used = 1 AND fallback_model LIKE '%/%' "
+                  "THEN fallback_model ELSE selected_model END")
+
+
 def load_cost_24h() -> dict[str, float]:
-    """Estimated spend per selected model over the last 24 hours."""
+    """Estimated spend over the last 24 hours, by the model that ran."""
     since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     conn = _connect()
     try:
         rows = conn.execute(
-            "SELECT selected_model, SUM(estimated_cost_usd) AS usd FROM routing_decisions "
-            "WHERE created_at >= ? AND estimated_cost_usd IS NOT NULL GROUP BY selected_model",
+            f"SELECT {MODEL_THAT_RAN} AS model, SUM(estimated_cost_usd) AS usd FROM routing_decisions "
+            "WHERE created_at >= ? AND estimated_cost_usd IS NOT NULL GROUP BY 1",
             (since,),
         ).fetchall()
-        return {row["selected_model"]: round(row["usd"] or 0.0, 6) for row in rows}
+        return {row["model"]: round(row["usd"] or 0.0, 6) for row in rows}
     except sqlite3.OperationalError:
         return {}
     finally:

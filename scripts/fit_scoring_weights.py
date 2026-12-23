@@ -105,6 +105,8 @@ def _fetch_rows(include_shadow: bool) -> list[dict[str, Any]]:
             WHERE selected_component_scores IS NOT NULL
               AND TRIM(selected_component_scores) != ''
               AND outcome_success IS NOT NULL
+              -- The outcome belongs to the model that ran, the scores to the one selected.
+              AND NOT (COALESCE(fallback_used, 0) = 1 AND COALESCE(fallback_model, selected_model) != selected_model)
               {mode_filter}
             """
         ).fetchall()
