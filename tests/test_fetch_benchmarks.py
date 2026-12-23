@@ -1,5 +1,7 @@
 import io
 import json
+
+import pytest
 import sys
 import urllib.error
 from email.message import Message
@@ -108,9 +110,9 @@ def test_score_aa_models_reads_camelcase_fields_relative_to_the_leader():
     scores = fb.score_aa_models(rows)
 
     # List prices do not become cost scores
-    assert scores["leader"] == {"reasoning": 1.0, "coding": 1.0, "tools": 0.7222}
+    assert scores["leader"] == {"reasoning": 1.0, "coding": 1.0, "tools": 1.0}
     # Half the leader's index lands halfway between 0.5 and 1.0
-    assert scores["mid"] == {"reasoning": 0.75, "coding": 0.75, "tools": 1.0}
+    assert scores["mid"] == {"reasoning": 0.75, "coding": 0.7083, "tools": 1.0}
     assert "unscored" not in scores
 
 
@@ -151,14 +153,14 @@ def test_nested_aa_release_schema_and_effort_variants_are_order_independent():
         {"release": {"slug": "future"}, "name": "Future (Medium)", "intelligenceIndex": 30,
          "scores": {"terminalbench-4-0": .9, "frontiercode-2-0": .9}},
         {"release": {"slug": "older"}, "intelligenceIndex": 40,
-         "scores": {"terminalbench-hard": .5, "scicode": .5, "tau2-bench": .5}},
+         "scores": {"terminalbench-4-0": .4, "frontiercode-2-0": .3, "terminalbench-hard": .99}},
     ]
     scores = fb.score_aa_models(rows)
     assert scores == fb.score_aa_models(list(reversed(rows)))
     assert scores["future"] == {"reasoning": 1.0, "coding": 1.0, "tools": 1.0}
     assert scores["older"]["reasoning"] == .8333
-    # Future's coherent max variant has coding .7, not the medium variant's .9.
-    assert scores["older"]["coding"] == .8571
+    # Half of the coherent max variant, not of the better-coding medium one.
+    assert scores["older"]["coding"] == .75
 
 
 def test_aa_nested_feed_maps_a_novel_catalog_model(monkeypatch):
@@ -238,3 +240,79 @@ def test_catalog_alias_index_maps_vendor_prefixed_nvidia_models(tmp_path, monkey
 
     assert fb._map_public_model_name("kimi-k3-1-pro") == "nvidia/moonshotai/kimi-k3.1-pro"
     assert fb._map_public_model_name("glm-5-3-flash") == "nvidia/z-ai/glm-5.3-flash"
+
+
+def _row(slug, index, **scores):
+    return {"release": {"slug": slug}, "intelligenceIndex": index, "scores": {k.replace("_", "-"): v for k, v in scores.items()}}
+
+
+def test_a_new_model_is_not_marked_down_for_skipping_an_old_eval():
+    # As on 2026-12-13: the newest model has only the newer terminal eval.
+    scores = fb.score_aa_models([
+        _row("newest", 61, terminalbench_4_1=.66, frontiercode_2_0=.44),
+        _row("lighter", 54, terminalbench_4_1=.55, terminalbench_4_0=.55, frontiercode_2_0=.48),
+    ])
+    assert scores["newest"]["coding"] == 1.0 > scores["lighter"]["coding"]
+
+
+def test_an_eval_few_models_have_is_not_used():
+    scores = fb.score_aa_models([
+        _row("a", 60, terminalbench_4_1=.6, frontiercode_2_0=.5),
+        _row("b", 50, terminalbench_4_1=.5, frontiercode_2_0=.4, scicode=.99),
+    ])
+    assert scores["a"]["coding"] == 1.0 > scores["b"]["coding"]
+
+
+@pytest.mark.parametrize("escaped", [False, True])
+def test_the_model_array_is_found_among_other_uses_of_the_same_key(monkeypatch, escaped):
+    monkeypatch.setattr(fb, "CATALOG_ALIAS_INDEX", {"gpt-9-3-sol": ["openai/gpt-9.3-sol"]})
+    cards = json.dumps([{"slug": "card", "intelligenceIndex": 1}] )
+    labels = '[{"axisLabels":{"intelligenceIndex":"Intelligence Index"}}]'
+    models = json.dumps([_row("gpt-9-3-sol", 60, frontiercode_2_0=.6), _row("other", 50, frontiercode_2_0=.5)])
+    page = f"x{labels}y{cards}z{models}w{labels}"
+    monkeypatch.setattr(fb, "_fetch_with_cache", lambda *a, **k: json.dumps(page) if escaped else page)
+    assert fb.fetch_artificialanalysis()["openai/gpt-9.3-sol"]["coding"] == 1.0
+
+
+def test_a_page_without_models_is_reported(monkeypatch, capsys):
+    monkeypatch.setattr(fb, "_fetch_with_cache", lambda *a, **k: '[{"axisLabels":{"intelligenceIndex":"x"}}]')
+    assert fb.fetch_artificialanalysis() == {}
+    assert "page layout may have changed" in capsys.readouterr().err
+
+
+def _measured(**extra):
+    return {**{f"lab/filler{i}": {"coding": .6} for i in range(fb.MIN_AA_MODELS)}, "openai/gpt-6.3": {"coding": .96, "reasoning": .97}, **extra}
+
+
+def test_a_model_that_left_the_leaderboard_stays_below_its_family():
+    aa = "artificialanalysis"
+    merged = {
+        "openai/gpt-6.3": {"coding": .96, "_source": aa},
+        "openai/gpt-6.2": {"coding": 1.0, "reasoning": .5, "_source": aa},
+        "openai/gpt-5.3-codex": {"coding": .989, "_source": aa},   # listed today, but without a coding result
+        "reseller/openai/gpt-6.3": {"coding": .99, "_source": aa},
+        "other/gpt-manual": {"coding": 1.0, "_source": "livebench"},
+    }
+    lowered = fb.refresh_unlisted_scores(merged, _measured(**{"openai/gpt-5.3-codex": {"reasoning": .78}}), {})
+    assert lowered == ["openai/gpt-5.3-codex", "openai/gpt-6.2"]
+    assert merged["openai/gpt-6.2"] == {"coding": .95, "reasoning": .5, "_source": aa}
+    assert merged["openai/gpt-5.3-codex"]["coding"] == .95
+    assert merged["reseller/openai/gpt-6.3"]["coding"] == .96
+    assert merged["openai/gpt-6.3"]["coding"] == .96 and merged["other/gpt-manual"]["coding"] == 1.0
+
+
+def test_an_old_score_moves_with_the_models_measured_both_times():
+    # A new Claude leads. The delisted one must not inherit its lead over the measured gpt.
+    before = {f"lab/filler{i}": {"coding": .9} for i in range(fb.MIN_AA_MODELS)}
+    now = {**{m: {"coding": .85} for m in before}, "openai/gpt-6.3": {"coding": .96}, "anthropic/claude-new": {"coding": 1.0}}
+    merged = {"anthropic/claude-old": {"coding": .99, "_source": "artificialanalysis"}}
+    fb.refresh_unlisted_scores(merged, now, before)
+    assert merged["anthropic/claude-old"]["coding"] == .9287
+    fb.refresh_unlisted_scores(merged, now, now)  # the next night changes nothing
+    assert merged["anthropic/claude-old"]["coding"] == .9287
+
+
+def test_a_partial_page_lowers_nothing():
+    merged = {"openai/gpt-6.2": {"coding": 1.0, "_source": "artificialanalysis"}}
+    assert fb.refresh_unlisted_scores(merged, {"openai/gpt-6.3": {"coding": .96}}, {}) == []
+    assert merged["openai/gpt-6.2"]["coding"] == 1.0

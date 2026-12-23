@@ -97,3 +97,13 @@ def test_sync_says_when_it_skips_an_old_snapshot(monkeypatch, capsys):
     monkeypatch.setattr(cli, "sync_snapshots", lambda snapshots: [{"provider": "openai", "skipped": "not newer than the last snapshot"}])
     cli.cmd_quota_sync(SimpleNamespace(input="-", skip_missing=False, json=False))
     assert capsys.readouterr().out == "openai: skipped, not newer than the last snapshot\n"
+
+
+def test_benchmarks_that_stop_updating_are_reported(store):
+    def warned(days):
+        with db._connect() as conn:
+            conn.execute("DELETE FROM benchmark_model_scores")
+            conn.execute("INSERT INTO benchmark_model_scores (model_id, source, updated_at) VALUES ('a/x', 'artificialanalysis', ?), "
+                         "('b/x', 'inherited:a/x', ?)", ((NOW - timedelta(days=days)).strftime("%Y-%m-%d"), NOW.strftime("%Y-%m-%d")))
+        return any("benchmark scores were last updated" in w for w in diagnostics.collect()["warnings"])
+    assert warned(10) and not warned(1)

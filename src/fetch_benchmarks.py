@@ -78,6 +78,9 @@ SOURCE_WEIGHTS: dict[str, float] = {
     "hf_leaderboard": 0.8,
 }
 
+MIN_AA_MODELS = 20
+UNLISTED_GAP = 0.01
+
 FETCH_RETRY_DELAYS = (1.0, 2.0, 4.0)
 MAX_RETRY_AFTER_SECONDS = 15.0
 PREFERRED_MODEL_PROVIDERS = (
@@ -133,62 +136,99 @@ def _mean(*values) -> Optional[float]:
     return sum(present) / len(present) if present else None
 
 
+# Interchangeable evals per slot, newest first, in the flat and nested spellings.
+AA_TESTS = {
+    "terminal": ("terminalbench-4-1", "terminalbench-4-0", "terminalbench-hard", "terminalbenchHard"),
+    "code": ("frontiercode-2-0", "scicode"),
+    "tau": ("tau2-bench", "tau2"),
+}
+
+
+def _aa_slug(row: dict) -> Optional[str]:
+    return row.get("slug") or (row.get("release") or {}).get("slug")
+
+
+def _finite(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
 def score_aa_models(models_raw: list[dict]) -> dict[str, dict]:
     """Turn Artificial Analysis leaderboard rows into score dimensions, keyed by slug.
 
-    The leaderboard uses camelCase fields and no longer publishes AA's coding
-    or agentic index, so both are rebuilt from their component evals. Quality
-    scores are relative to the leaderboard leader and mapped onto 0.5-1.0, the
-    range of the 0.70 default and the manual overrides, so a benchmarked
+    The leaderboard no longer publishes AA's coding or agentic index, so both are
+    rebuilt from their component evals. Every model is read on the same version of
+    an eval, the one most models have, and each eval counts relative to its leader:
+    a new model that skipped an old, easier eval must not look worse for it.
+
+    Quality scores are relative to the leaderboard leader and mapped onto 0.5-1.0,
+    the range of the 0.70 default and the manual overrides, so a benchmarked
     mid-tier model does not rank below one with no benchmark at all.
 
     List prices are left out: the paid models OpenClaw runs here go through
     subscriptions (Claude login, ChatGPT), where the quota penalty, not the
     per-token price, is what limits use.
     """
-    def number(*values):
-        return next((float(v) for v in values if not isinstance(v, bool)
-                     and isinstance(v, (int, float)) and math.isfinite(v)), None)
+    def value(row, test):
+        flat = _finite(row.get(test))
+        return flat if flat is not None else _finite((row.get("scores") or {}).get(test))
 
-    raw: dict[str, dict] = {}
-    for row in models_raw:
-        # AA moved identity into release and evals into a nested score map.
-        # Keep flat payloads supported too, without hardcoding model names.
-        release = row.get("release") or {}
-        slug = row.get("slug") or release.get("slug")
-        if not slug or row.get("deprecated"):
+    rows = [row for row in models_raw if _aa_slug(row) and not row.get("deprecated")]
+    chosen = {}
+    for slot, tests in AA_TESTS.items():
+        coverage = {t: len({_aa_slug(row) for row in rows if value(row, t) is not None}) for t in tests}
+        chosen[slot] = max(tests, key=lambda t: coverage[t])  # a tie goes to the newest
+
+    # Pick one coherent effort variant, not last-row-wins or an artificial
+    # mixture of each variant's best dimensions.
+    best: dict[str, dict] = {}
+    for row in rows:
+        evals = {"reasoning": _finite(row.get("intelligenceIndex")), **{slot: value(row, t) for slot, t in chosen.items()}}
+        rank = tuple(-1.0 if v is None else v for v in evals.values())
+        slug = _aa_slug(row)
+        if slug not in best or rank > best[slug]["rank"]:
+            best[slug] = {"rank": rank, "evals": evals}
+
+    def relative(table: dict[str, dict]) -> dict[str, dict]:
+        leaders: dict[str, float] = {}
+        for entry in table.values():
+            for name, v in entry.items():
+                if v is not None:
+                    leaders[name] = max(leaders.get(name, 0.0), v)
+        return {slug: {name: max(0.0, v / leaders[name]) for name, v in entry.items()
+                       if v is not None and leaders[name] > 0} for slug, entry in table.items()}
+
+    ratios = relative({slug: entry["evals"] for slug, entry in best.items()})
+    dims = relative({slug: {
+        "reasoning": e.get("reasoning"),
+        "coding": _mean(e.get("terminal"), e.get("code")),
+        "tools": _mean(e.get("terminal"), e.get("tau")),
+    } for slug, e in ratios.items()})
+    return {slug: {dim: round(0.5 + 0.5 * v, 4) for dim, v in entry.items()} for slug, entry in dims.items() if entry}
+
+
+def _find_aa_rows(text: str) -> list[dict]:
+    """The page's array of models: the one with the most rows that name a model.
+
+    The same key also appears in axis labels and score cards, before or after the models.
+    """
+    decoder = json.JSONDecoder()
+    best: list[dict] = []
+    tried: set[int] = set()
+    for marker in re.finditer(r'"intelligenceIndex"', text):
+        start = text.rfind("[{", 0, marker.start())
+        if start == -1 or start in tried:
             continue
-        scores = row.get("scores") or {}
-        terminal = number(row.get("terminalbenchHard"), scores.get("terminalbench-4-0"),
-                          scores.get("terminalbench-hard"))
-        code = number(row.get("scicode"), scores.get("frontiercode-2-0"), scores.get("scicode"))
-        dims = {
-            "reasoning": number(row.get("intelligenceIndex")),
-            "coding": _mean(terminal, code),
-            "tools": _mean(terminal, number(row.get("tau2"), scores.get("tau2-bench"))),
-        }
-        # Pick one coherent effort variant, not last-row-wins or an artificial
-        # mixture of each variant's best dimensions.
-        def variant_rank(values):
-            return tuple(values[d] if values[d] is not None else -1.0
-                         for d in ("reasoning", "coding", "tools"))
-        if slug not in raw or variant_rank(dims) > variant_rank(raw[slug]):
-            raw[slug] = dims
-    leaders = {
-        dim: max((dims[dim] for dims in raw.values() if isinstance(dims[dim], (int, float))), default=0.0)
-        for dim in ("reasoning", "coding", "tools")
-    }
-
-    result: dict[str, dict] = {}
-    for slug in raw:
-        entry = {
-            dim: round(0.5 + 0.5 * max(0.0, min(1.0, value / leaders[dim])), 4)
-            for dim, value in raw[slug].items()
-            if isinstance(value, (int, float)) and leaders[dim] > 0
-        }
-        if entry:
-            result[slug] = entry
-    return result
+        tried.add(start)
+        try:
+            rows, _ = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        rows = [row for row in rows if isinstance(row, dict) and "intelligenceIndex" in row and _aa_slug(row)]
+        if len(rows) > len(best):
+            best = rows
+    return best
 
 
 def fetch_artificialanalysis() -> dict[str, dict]:
@@ -200,15 +240,12 @@ def fetch_artificialanalysis() -> dict[str, dict]:
 
     Fields extracted (see score_aa_models):
       intelligenceIndex                → reasoning
-      terminalbenchHard / terminalbench-4-0 + scicode / frontiercode-2-0 → coding
-      terminalbenchHard / terminalbench-4-0 + tau2 / tau2-bench         → tools
+      terminal + code evals (AA_TESTS)  → coding
+      terminal + tau evals (AA_TESTS)   → tools
 
     The slug or release.slug field is used for catalog-based identity mapping.
     """
-    import re as _re
-
     PAGE_URL = "https://artificialanalysis.ai/leaderboards/models"
-    ARRAY_MARKER = '"intelligenceIndex"'
 
     try:
         raw = _fetch_with_cache(
@@ -223,71 +260,10 @@ def fetch_artificialanalysis() -> dict[str, dict]:
         print(f"    artificialanalysis fetch error: {e}")
         return {}
 
-    # The data is JSON-escaped inside a Next.js HTML payload
-    # Unescape it first so we can parse the JSON normally
-    if '\\"intelligenceIndex\\"' in raw:
-        # Find the outer string boundary and unescape it
-        idx = raw.find('\\"intelligenceIndex\\"')
-        # Find the start of the enclosing string — look for [{ pattern escaped
-        start = raw.rfind('[{\\"', 0, idx)
-        if start != -1:
-            # Find the end: look for the closing ] of the array
-            # We'll extract a large slice and unescape it
-            end_hint = raw.find('\\"]', idx)
-            slice_raw = raw[start:end_hint + 20000] if end_hint != -1 else raw[start:start + 2_000_000]
-            # Unescape: replace \" with " and \\ with \
-            unescaped = slice_raw.replace('\\"', '"').replace('\\\\', '\\')
-            raw = unescaped  # continue with unescaped data
-            ARRAY_MARKER = '"intelligenceIndex"'
-        else:
-            print("    artificialanalysis: could not find array start in escaped data")
-            return {}
-
-    # Find the array of model objects
-    idx = raw.find(ARRAY_MARKER)
-    if idx == -1:
-        print("    artificialanalysis: marker not found in page")
-        return {}
-
-    # Walk back to find the opening [ of the array
-    start = raw.rfind('[{', 0, idx)
-    if start == -1:
-        print("    artificialanalysis: could not find array start")
-        return {}
-
-    # Walk forward to find the end of the array
-    partial = raw[start:]
-    depth = 0
-    in_str = False
-    escape = False
-    end = -1
-    for i, c in enumerate(partial):
-        if escape:
-            escape = False
-            continue
-        if c == '\\' and in_str:
-            escape = True
-            continue
-        if c == '"' and not escape:
-            in_str = not in_str
-            continue
-        if not in_str:
-            if c in ('[', '{'):
-                depth += 1
-            elif c in (']', '}'):
-                depth -= 1
-                if depth == 0:
-                    end = i
-                    break
-
-    if end == -1:
-        print("    artificialanalysis: could not find array end")
-        return {}
-
-    try:
-        models_raw = json.loads(partial[:end + 1])
-    except Exception as e:
-        print(f"    artificialanalysis: JSON parse error: {e}")
+    # The data is JSON-escaped inside a Next.js HTML payload.
+    models_raw = _find_aa_rows(raw) or _find_aa_rows(raw.replace('\\"', '"').replace('\\\\', '\\'))
+    if not models_raw:
+        print("    [warning] artificialanalysis: no model rows found; the page layout may have changed", file=sys.stderr)
         return {}
 
     print(f"    {len(models_raw)} models found in AA page")
@@ -1195,6 +1171,56 @@ def merge_scores(existing: dict, new_scores: dict, force: bool) -> dict:
     return merged
 
 
+def refresh_unlisted_scores(merged: dict[str, dict], measured: dict[str, dict], previous: dict[str, dict]) -> list[str]:
+    """Update leaderboard scores that this run did not measure (`measured`: what it did).
+
+    Scores are relative to the leader of their day, so an old score would stay on top
+    forever. The same model under another provider takes the new score. Any other old
+    score moves as much as the models scored both in `previous` and now, and stays just
+    below the best new one in its model family (gpt, claude).
+    Changes `merged` in place and returns the models it lowered.
+    """
+    if len(measured) < MIN_AA_MODELS:
+        return []  # a partial page says nothing about who left
+
+    def name(model_id):
+        return model_id.rsplit("/", 1)[-1].replace(".", "-").lower()
+
+    def family(model_id):
+        return re.match(r"[a-z]*", name(model_id)).group()
+
+    shift = {}
+    for dim in ("reasoning", "coding", "tools"):
+        moves = [(scores[dim] - 0.5) / (previous[m][dim] - 0.5) for m, scores in measured.items()
+                 if scores.get(dim) is not None and (previous.get(m, {}).get(dim) or 0) > 0.6]
+        # Only downwards: a leader that left the page is no reason to raise an old score.
+        shift[dim] = min(1.0, statistics.median(moves)) if len(moves) >= 5 else 1.0
+
+    twins = {name(m): scores for m, scores in sorted(measured.items())}
+    lowered = set()
+    for model_id, entry in merged.items():
+        source = str(entry.get("_source"))
+        if "artificialanalysis" not in source or "inherited:" in source:
+            continue
+        for dim in ("reasoning", "coding", "tools"):
+            if entry.get(dim) is None or measured.get(model_id, {}).get(dim) is not None:
+                continue
+            twin = twins.get(name(model_id), {}).get(dim)
+            if twin is not None:
+                entry[dim] = twin
+                continue
+            current = {m: scores[dim] for m, scores in measured.items() if scores.get(dim) is not None}
+            best = max((v for m, v in current.items() if family(m) == family(model_id)),
+                       default=max(current.values(), default=None))
+            score = 0.5 + (entry[dim] - 0.5) * shift[dim] if entry[dim] > 0.5 else entry[dim]
+            if best is not None:
+                score = min(score, best - UNLISTED_GAP)
+            if round(score, 4) < entry[dim]:
+                entry[dim] = round(score, 4)
+                lowered.add(model_id)
+    return sorted(lowered)
+
+
 def _load_catalog_models() -> list[str]:
     """Return every OpenClaw model key from the raw catalog."""
     try:
@@ -1336,6 +1362,11 @@ def main():
     merged = dict(existing)
     for model_id, new_scores in aggregated_new.items():
         merged[model_id] = merge_scores(merged.get(model_id, {}), new_scores, args.force)
+
+    measured = {m: e for m, entries in all_new.items() for e in entries if e.get("_source") == "artificialanalysis"}
+    lowered = refresh_unlisted_scores(merged, measured, existing)
+    if lowered:
+        print(f"Old leaderboard scores kept below current models: {len(lowered)}")
 
     # Then densify over the full OC catalog so every model has a row.
     merged = densify_benchmark_scores(merged)

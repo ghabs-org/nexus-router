@@ -29,6 +29,7 @@ OUTAGE_STREAK = 3
 OUTAGE_WINDOW = timedelta(hours=24)
 QUOTA_FEEDS = ("openai", "openai-codex")
 STALE_QUOTA = timedelta(hours=2)
+STALE_BENCHMARKS = timedelta(days=3)
 
 
 def _mtime(path: Path):
@@ -142,6 +143,15 @@ def _openclaw_plugin(now: datetime) -> dict:
     return summary
 
 
+def _benchmarks_measured():
+    """Newest day the main benchmark source scored a model, or None."""
+    db.ensure_schema()
+    with db._connect() as conn:
+        row = conn.execute("SELECT MAX(updated_at) FROM benchmark_model_scores WHERE source LIKE '%artificialanalysis%' "
+                           "AND source NOT LIKE 'inherited:%'").fetchone()
+    return _parse(f"{row[0]}T00:00:00+00:00") if row and row[0] else None
+
+
 def _outages(now: datetime, offered: Optional[set] = None) -> list[dict]:
     """Providers whose most recent turns all failed, counted for the model that ran.
 
@@ -228,6 +238,10 @@ def collect(router=None, cli_proxy=None) -> dict:
         measured = _parse(health[name].quota_updated_at) if name in health else None
         if measured and now - measured > STALE_QUOTA:
             warnings.append(f"{name} quota was last measured {_when(measured.isoformat())} (quota-collect timer?)")
+
+    scored = _benchmarks_measured()
+    if scored and now - scored > STALE_BENCHMARKS:
+        warnings.append(f"benchmark scores were last updated on {scored:%-d %b}; model ranking is out of date (benchmark-sync)")
 
     policies = _policies()
     warnings += [f"policy {name}: {state}" for name, state in policies.items() if state != "ok"]
