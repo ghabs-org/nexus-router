@@ -981,6 +981,12 @@ def replace_benchmark_scores(models: dict[str, dict[str, Any]]) -> None:
         conn.close()
 
 
+def provider_switched_off(control: dict) -> bool:
+    """Whether a providers row is turned off. Every routing path uses this one rule."""
+    status = str(control.get("status") or "enabled").strip().lower()
+    return not control.get("enabled", 1) or status in {"disabled", "maintenance"}
+
+
 def load_providers(providers: Optional[list[str]] = None) -> dict[str, dict[str, Any]]:
     conn = _connect()
     try:

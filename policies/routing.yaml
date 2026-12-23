@@ -13,6 +13,9 @@ cli_proxy:
   pin_ttl_seconds: 86400
   connect_timeout_seconds: 5
   read_timeout_seconds: 300
+  # Limit from arrival to the first answer bytes, over all attempts; streams that have
+  # started are never cut. 0 = off. See docs/shared-infrastructure.md.
+  request_deadline_seconds: 0
   providers:
     anthropic:
       base_url: https://api.anthropic.com

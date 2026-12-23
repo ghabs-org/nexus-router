@@ -19,7 +19,8 @@ import yaml
 from . import complexity, cooldowns, db, escalation
 from .cli_adapters import UnsupportedConversion, convert_request, convert_response, convert_stream
 from .cli_classifier import CallCategory, CliPayloadClassifier, opening_text
-from .db import load_providers
+from .db import load_providers, provider_switched_off
+from .deadline import Deadline, DeadlineExceeded
 from .health import load_provider_health
 from .health_updater import observe_turn_outcome
 from .paths import POLICIES_ROOT
@@ -239,6 +240,7 @@ class CliProxy:
         pin_ttl = cls._parse_float(config, "pin_ttl_seconds", 86400, minimum=0.0, exclusive_min=True)
         cls._parse_float(config, "connect_timeout_seconds", 5, minimum=0.0, exclusive_min=True)
         cls._parse_float(config, "read_timeout_seconds", 300, minimum=0.0, exclusive_min=True)
+        cls._parse_float(config, "request_deadline_seconds", 0, minimum=0.0)
         cls._parse_float(config, "min_health_score", 0.8, minimum=0.0, maximum=1.0)
         cls._parse_float(config, "learned_margin", 0.15, minimum=0.0)
         qa_cfg = config.get("quota_awareness")
@@ -401,8 +403,7 @@ class CliProxy:
             scores, meta, controls = self._quota_target_scores(targets, qa_cfg)
             indexed = list(enumerate(targets))
             indexed.sort(key=lambda item: (
-                (not controls.get(item[1].provider, {}).get("enabled", 1)
-                 or controls.get(item[1].provider, {}).get("status") in {"disabled", "maintenance"}),
+                provider_switched_off(controls.get(item[1].provider, {})),
                 not controls.get(item[1].provider, {}).get("allow_primary", 1),
                 -scores[item[1]],
                 item[0],
@@ -501,7 +502,7 @@ class CliProxy:
         # must affect active pinned sessions as well as new sessions.
         controls = load_providers([target.provider]).get(target.provider)
         health = load_provider_health([target.provider]).get(target.provider)
-        if not controls or not controls.get("enabled") or controls.get("status") in {"disabled", "maintenance"}:
+        if not controls or provider_switched_off(controls):
             return False
         if not controls.get("allow_fallback" if fallback else "allow_primary", 1):
             return False
@@ -637,14 +638,15 @@ class CliProxy:
         except (ValueError, TypeError, AttributeError) as exc:
             _json_response(handler, 400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
             return
-        timeout = httpx.Timeout(float(self.config.get("read_timeout_seconds", 300)),
-                                connect=float(self.config.get("connect_timeout_seconds", 5)))
+        deadline = self._deadline()
         with self.lock:
             pin = self.pins.get(classification.session)
         candidates, _ = self._ordered(classification.category)
         if pin and pin.category == classification.category:
             candidates = [pin.target] + [t for t in candidates if t != pin.target]
         for index, target in enumerate(candidates):
+            if deadline.expired:
+                break
             if "messages" not in self.providers[target.provider].get("protocols", []):
                 continue
             if not self._healthy(target, fallback=index > 0, category=classification.category):
@@ -656,11 +658,10 @@ class CliProxy:
             base = self.providers[target.provider]["base_url"].rstrip("/")
             endpoint = "/messages/count_tokens" if base.endswith("/v1") else "/v1/messages/count_tokens"
             try:
-                with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
-                    response = client.post(base + endpoint, json={**body, "model": target.model}, headers=headers)
-            except httpx.HTTPError:
+                response = asyncio.run(self._post(base + endpoint, {**body, "model": target.model}, headers, deadline))
+            except (httpx.HTTPError, TimeoutError):
                 continue
-            if response.status_code >= 500 or response.status_code in {401, 403, 404, 429}:
+            if self._retry_status(response.status_code):
                 continue
             content = response.content
             handler.send_response(response.status_code)
@@ -674,9 +675,22 @@ class CliProxy:
         _json_response(handler, 404, {"error": {"type": "not_found_error",
                                                 "message": "No healthy messages-native upstream for count_tokens"}})
 
+    def _timeout(self):
+        return httpx.Timeout(float(self.config.get("read_timeout_seconds", 300)),
+                             connect=float(self.config.get("connect_timeout_seconds", 5)))
+
+    def _deadline(self):
+        return Deadline(self.config.get("request_deadline_seconds", 0))
+
+    async def _post(self, url, payload, headers, deadline):
+        async with asyncio.timeout(deadline.remaining()):
+            async with httpx.AsyncClient(timeout=self._timeout(), trust_env=False, follow_redirects=False) as client:
+                return await client.post(url, json=payload, headers=headers)
+
     def handle(self, handler, body, path):
         from .http_helpers import json_response as _json_response
         self._reload_if_changed()
+        deadline = self._deadline()
         try:
             self._validate(body)
             classification = self.classifier.classify(body, dict(handler.headers))
@@ -686,11 +700,16 @@ class CliProxy:
         guard = self.session_locks[int(classification.session[:8], 16) % len(self.session_locks)]
         # Background calls never acquire the main session lock or mutate its pin.
         if classification.category in BACKGROUND:
-            asyncio.run(self._forward(handler, body, path, classification))
-        else:
-            with guard:
+            asyncio.run(self._forward(handler, body, path, classification, deadline))
+            return
+        try:
+            with deadline.holding(guard):
                 classification = self._promoted(classification, body, PATHS[path])
-                asyncio.run(self._forward(handler, body, path, classification))
+                asyncio.run(self._forward(handler, body, path, classification, deadline))
+        except DeadlineExceeded:
+            errors = ["deadline_exceeded: an earlier request of this session is still running"]
+            self._record_turn(classification, None, False, errors)
+            _json_response(handler, 504, self._timeout_error(deadline, errors))
 
     @staticmethod
     def _validate(body):
@@ -741,7 +760,17 @@ class CliProxy:
     def _usage_tap(self, streaming):
         return UsageTap(streaming)
 
-    async def _forward(self, handler, body, path, classification):
+    @staticmethod
+    def _timeout_error(deadline, errors):
+        return {"error": {"type": "timeout_error", "attempts": errors,
+                          "message": f"No upstream answered within the {deadline.seconds:g}-second request deadline"}}
+
+    async def _forward(self, handler, body, path, classification, deadline):
+        """Try each candidate until one answers.
+
+        The deadline covers everything up to the first bytes for the client. From then on
+        the answer runs to its end under read_timeout_seconds, however long it streams.
+        """
         from .http_helpers import json_response as _json_response
         source = PATHS[path]
         with self.lock:
@@ -762,8 +791,7 @@ class CliProxy:
                 return
             candidates = [pin.target]
         errors = []
-        timeout = httpx.Timeout(float(self.config.get("read_timeout_seconds", 300)),
-                                connect=float(self.config.get("connect_timeout_seconds", 5)))
+        out_of_time = False
         # A request-scoped client keeps async resources on the handler's loop.
         # All fallback attempts reuse its connections; no upstream retries occur
         # after response headers have been committed to the CLI.
@@ -771,9 +799,12 @@ class CliProxy:
             provider["base_url"].removesuffix("/v1"): httpx.AsyncHTTPTransport(uds=provider["unix_socket"])
             for provider in self.providers.values() if provider.get("unix_socket")
         }
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False,
+        async with httpx.AsyncClient(timeout=self._timeout(), trust_env=False, follow_redirects=False,
                                      mounts=mounts) as client:
             for index, target in enumerate(candidates):
+                if deadline.expired:
+                    out_of_time = True
+                    break
                 if not self._healthy(target, fallback=index > 0, category=category):
                     errors.append(f"{target.label}: unhealthy_or_disabled")
                     continue
@@ -789,9 +820,11 @@ class CliProxy:
                     continue
                 start = time.monotonic()
                 committed = False
+                allowed = deadline.remaining()
+                attempt = asyncio.timeout(allowed)
                 try:
                     self._before_attempt(classification, target)
-                    async with client.stream("POST", url, json=payload, headers=headers) as response:
+                    async with attempt, client.stream("POST", url, json=payload, headers=headers) as response:
                         status = response.status_code
                         if self._retry_status(status):
                             error = "auth" if status in {401, 403} else "rate_limit" if status == 429 else "server"
@@ -810,6 +843,17 @@ class CliProxy:
                         content = None
                         if converted and not streaming:
                             content = json.dumps(convert_response(json.loads(await response.aread()), source, target.model)).encode()
+                        chunks, first = None, b""
+                        if content is None:
+                            chunks = convert_stream(response, source, target.model) if converted and streaming else response.aiter_bytes()
+                        if deadline:
+                            # Headers can arrive long before the answer, so wait for the answer
+                            # itself while another target can still take over.
+                            if content is None and streaming:
+                                first = await anext(chunks, b"")
+                            elif content is None:
+                                content = b"".join([chunk async for chunk in chunks])
+                            attempt.reschedule(None)
                         if status < 400:
                             self._pin(classification, target)
                         cache_pinned = bool(pinned and target == pin.target)
@@ -850,13 +894,17 @@ class CliProxy:
                                 recorded = True
                                 handler.wfile.write(content)
                             else:
-                                chunks = convert_stream(response, source, target.model) if converted and streaming else response.aiter_bytes()
-                                async for chunk in chunks:
-                                    # No chunk_size: never wait to fill a buffer before
-                                    # forwarding the first upstream SSE bytes.
+                                def send(chunk):
                                     handler.wfile.write(chunk)
                                     handler.wfile.flush()
                                     tap.feed(chunk)
+
+                                if first:
+                                    send(first)
+                                async for chunk in chunks:
+                                    # No chunk_size: never wait to fill a buffer before
+                                    # forwarding the first upstream SSE bytes.
+                                    send(chunk)
                             outcome_status = status
                         except (BrokenPipeError, ConnectionResetError):
                             outcome_status = CLIENT_CLOSED
@@ -873,6 +921,15 @@ class CliProxy:
                         return
                 except (BrokenPipeError, ConnectionResetError):
                     return  # Client disconnect is not a provider health failure.
+                except TimeoutError:
+                    if not attempt.expired():
+                        raise  # the client's own socket timed out
+                    # A target that got only the tail of the budget is not to blame for missing it.
+                    if allowed >= deadline.seconds / 2:
+                        self._observe(target, None, start, "timeout", category)
+                    errors.append(f"{target.label}: deadline_exceeded")
+                    out_of_time = True
+                    break
                 except (httpx.HTTPError, UnsupportedConversion, ValueError, KeyError) as exc:
                     self._observe(target, None, start, "timeout" if isinstance(exc, httpx.TimeoutException) else "server", category)
                     errors.append(f"{target.label}: {type(exc).__name__}")
@@ -881,4 +938,7 @@ class CliProxy:
                         handler.close_connection = True
                         return
         self._record_turn(classification, None, False, errors)
+        if out_of_time:
+            _json_response(handler, 504, self._timeout_error(deadline, errors))
+            return
         _json_response(handler, 503, {"error": {"type": "overloaded_error", "message": "No healthy compatible CLI upstream", "attempts": errors}})

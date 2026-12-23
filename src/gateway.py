@@ -15,6 +15,7 @@ import yaml
 from . import db, escalation as escalation_signals
 from .cli_adapters import UnsupportedConversion
 from .cli_proxy import BACKGROUND, CliProxy, UsageTap
+from .deadline import DeadlineExceeded
 from .gateway_auth import GatewayAuth
 from .gateway_policy import GatewayPolicy, PolicyError
 from .gateway_state import GatewayState
@@ -115,6 +116,7 @@ class GatewayProxy(CliProxy):
     def handle(self, handler, body, path):
         admitted = False
         reservation = None
+        deadline = self._deadline()
         try:
             self._validate(body)
             wire = {"/v1/messages": "messages", "/v1/responses": "responses", "/v1/chat/completions": "chat"}[path]
@@ -123,7 +125,7 @@ class GatewayProxy(CliProxy):
             guard = self.session_locks[int(session[:8], 16) % len(self.session_locks)]
             # Resolve both model and effort inside the same lock as forwarding.
             # Concurrent first requests cannot commit different task profiles.
-            with guard:
+            with deadline.holding(guard):
                 classification = self.classification(body, dict(handler.headers), handler.principal, wire)
                 from .gateway_budget import BudgetLedger
                 if BudgetLedger().reserve(classification, handler.limits, self.config, normalized):
@@ -134,7 +136,9 @@ class GatewayProxy(CliProxy):
                 if ticket and not classification.explanation.get("pin_reused"):
                     from .gateway_escalation import Escalations
                     Escalations().claim(ticket,handler.principal,classification.session)
-                asyncio.run(self._forward(handler, body, path, classification))
+                asyncio.run(self._forward(handler, body, path, classification, deadline))
+        except DeadlineExceeded:
+            error_response(handler, 504, "An earlier request of this session is still running")
         except (PolicyError, ValueError, TypeError, AttributeError) as exc:
             if not handler.committed:
                 error_response(handler, getattr(exc, "status", 400), str(exc))
@@ -240,7 +244,7 @@ class GatewayProxy(CliProxy):
 def error_response(handler, status, message):
     kind = {400: "invalid_request_error", 401: "authentication_error", 402: "billing_error",
             403: "permission_error", 404: "not_found_error", 409: "invalid_request_error",
-            413: "request_too_large", 429: "rate_limit_error", 503: "overloaded_error"}.get(status, "api_error")
+            413: "request_too_large", 429: "rate_limit_error", 503: "overloaded_error", 504: "timeout_error"}.get(status, "api_error")
     json_response(handler, status, {"type": "error", "error": {"type": kind, "message": message}})
 
 

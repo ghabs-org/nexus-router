@@ -82,9 +82,9 @@ python -m pytest -q
 
 ## Phase 6 — Shared infrastructure and request deadlines
 
-- [ ] Map common eligibility, health, fallback and explanation logic across the core router, CLI proxy and gateway. Preserve protocol-specific streaming, authentication and continuation behavior.
-- [ ] Apply a monotonic end-to-end deadline across fallback attempts. Pass only the remaining time to each attempt and define how the deadline interacts with active streams.
-- [ ] Use slow mock upstreams to verify bounded total latency and no replay after commitment. Run cross-path contract tests before extracting shared code.
+- [x] Map common eligibility, health, fallback and explanation logic across the core router, CLI proxy and gateway. Preserve protocol-specific streaming, authentication and continuation behavior.
+- [x] Apply a monotonic end-to-end deadline across fallback attempts. Pass only the remaining time to each attempt and define how the deadline interacts with active streams.
+- [x] Use slow mock upstreams to verify bounded total latency and no replay after commitment. Run cross-path contract tests before extracting shared code.
 
 ## Handoff after each phase
 
@@ -184,4 +184,16 @@ Record changed files, commands and results, unresolved risks, and any feature fl
 - **Deployed on 2026-12-23** (`llm-cli-proxy`, new branch `develop`; `main` does not have it): a model the login may not use returns 404 `model_not_found` instead of 502. In the gateway log, runs whose only error was a 404 made one request.
 - **Rollback:** set `cooldowns.repeat_failures: 0` in `policies/routing.yaml` to turn off only the block. For the whole change, tag `nexus-router:rollback-20261223-dashboard` as `latest` and run `docker compose up -d nexus-router` in `deploy/`; revert `8b00a99` and restart `openclaw-gateway` for the plugin.
 - **Fixed afterwards:** `llm-cli-proxy` restarts always waited five minutes, because `systemd/wait_idle.py` did not count the session cleanup thread. Feedback cards failed because the plugin used agent names such as `lampo` as Telegram user ids; it now skips the card for senders that are not Telegram users.
-- **Next:** Phase 6. The open Phase 3 comparison still needs CLI and gateway traffic.
+- **Next:** Phase 6, below.
+
+### Phase 6 handoff (2026-12-23)
+
+- **Scope completed:** the map of shared logic, an end-to-end request deadline for the CLI proxy and gateway, and contract tests across the three paths. Not deployed.
+- **Finding:** the gateway already extends the CLI proxy, so both share one health check and attempt loop. The core router and the wire paths agreed on all 12 shared provider and model states before any change. They differ in two on purpose: minimum health, and providers with no database row. `docs/shared-infrastructure.md` has the full map.
+- **Extracted:** only the rule for a switched-off provider, which was written out in five places (`db.provider_switched_off`). Nothing else was duplicated enough to justify moving it.
+- **Deadline:** `request_deadline_seconds` covers classification, waiting for the same session, and all attempts, up to the first answer bytes. Streams that have started are never cut. Running out returns 504.
+- **Changed files:** `src/deadline.py`, `src/cli_proxy.py`, `src/gateway.py`, `src/db.py`, `src/health.py`, `src/generate_registry.py`, `src/provider_freshness.py`, `policies/routing.yaml`, `tests/test_request_deadline.py`, `tests/test_cross_path_contract.py`, `docs/shared-infrastructure.md`, `docs/cowork-gateway.md`, `README.md`.
+- **Verification:** 676 tests pass. The deadline tests use real local HTTP servers that hang before the headers, after the headers, or mid-stream. Ten deliberate defects were each caught. No live provider was tested.
+- **Feature flag / rollback:** off by default (`request_deadline_seconds: 0`). With it off, attempts, streaming and commitment work as before.
+- **Risks:** a silent first target can use the whole deadline unless `read_timeout_seconds` is shorter. SQLite calls and classification count against the deadline but are not interrupted.
+- **Next:** all six phases are built. Still open: the Phase 3 comparison for the CLI proxy and gateway, and choosing a deadline value. Both need recorded CLI and gateway traffic.

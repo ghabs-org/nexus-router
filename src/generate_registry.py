@@ -40,10 +40,10 @@ ROOT = Path(__file__).parent.parent
 
 try:
     from .paths import RAW_CATALOG_FILE as RAW_CATALOG, POLICIES_ROOT, REGISTRY_FILE as OUT_FILE, ensure_parent
-    from .db import load_benchmark_scores, load_outcome_counts, load_providers
+    from .db import load_benchmark_scores, load_outcome_counts, load_providers, provider_switched_off
 except ImportError:
     from paths import RAW_CATALOG_FILE as RAW_CATALOG, POLICIES_ROOT, REGISTRY_FILE as OUT_FILE, ensure_parent
-    from db import load_benchmark_scores, load_outcome_counts, load_providers
+    from db import load_benchmark_scores, load_outcome_counts, load_providers, provider_switched_off
 
 FAMILIES_FILE    = POLICIES_ROOT / "families.yaml"
 OVERRIDES_FILE   = POLICIES_ROOT / "overrides.yaml"
@@ -348,10 +348,7 @@ def _gemini_cli_enabled() -> bool:
         control = load_providers(["google-gemini-cli"]).get("google-gemini-cli") or {}
     except Exception:
         return False
-    if not bool(control.get("enabled", 0)):
-        return False
-    status = str(control.get("status") or "enabled").lower()
-    if status in {"disabled", "maintenance"}:
+    if not control or provider_switched_off(control):
         return False
     auth = str(control.get("auth_status") or "unknown").lower()
     return auth not in {"missing", "expired"}

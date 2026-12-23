@@ -99,7 +99,9 @@ transport timeouts open a 60-second DB cooldown. Expired transient circuits can
 be tried again, while disabled/auth-expired/quota-exhausted providers remain
 blocked. Failover is permitted before response headers are sent. A failure after
 streaming starts closes that response and records health without replaying text
-or tool calls against another provider.
+or tool calls against another provider. `cli_proxy.request_deadline_seconds` (off by
+default) limits the total time to the first answer bytes over all attempts; see
+[`docs/shared-infrastructure.md`](docs/shared-infrastructure.md).
 
 A per-model breaker sits under the provider circuit: 5xx, transport timeouts and
 404 (unknown model) count against `provider:model` for its call category, and

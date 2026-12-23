@@ -9,7 +9,7 @@ from datetime import timedelta, datetime, timezone
 from typing import Optional
 
 from .types import ProviderHealth
-from .db import load_provider_health_state, load_providers, upsert_provider_health_state
+from .db import load_provider_health_state, load_providers, upsert_provider_health_state, provider_switched_off
 
 AUTH_STATUSES_OK = {"ok"}
 AUTH_STATUSES_BLOCKED = {"expired", "missing"}
@@ -124,9 +124,7 @@ def load_provider_health(providers: Optional[list[str]] = None) -> dict[str, Pro
 
     for pid, data in rows.items():
         control = provider_controls.get(pid) or {}
-        provider_enabled = bool(control.get("enabled", 1))
-        provider_status = str(control.get("status") or "enabled").lower()
-        if not provider_enabled or provider_status in {"disabled", "maintenance"}:
+        if provider_switched_off(control):
             result[pid] = ProviderHealth(
                 provider=pid,
                 auth=data.get("auth", "unknown"),
