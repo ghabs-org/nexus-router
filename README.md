@@ -168,6 +168,14 @@ does not establish that TCP binding or a live CLI attachment works.
 - **Model cooldowns:** a failed `/outcome` counts against the decision's model on its
   effective task type (a fallback outcome counts against the primary and is credited
   to the fallback); cooling models are excluded as `model_cooldown`.
+  A model that fails hours apart never fills that window, so `cooldowns.repeat_failures`
+  (5) failed turns in a row, over all task types, also block it for `repeat_block_seconds`
+  (one hour). Each failed retry doubles the block, up to `repeat_block_max_seconds` (a
+  day); a success clears it. Blocked models are still used when nothing else is eligible.
+- **Who gets the credit:** after a fallback, `/outcome` counts the turn for
+  `fallback_model` (a full `provider/model` id) and a failure for the selected model.
+  Send `selected_skipped: true` when the selected model never ran, as the plugin does
+  for shadow picks and for models it swaps out after a recent failure.
 - **A/B experiments:** `experiment:` in `routing.yaml` (commented example) deep-merges
   the chosen variant over `scoring:` for that call and tags the decision `policy_id`.
   Compare with `python scripts/policy_experiment_report.py --experiment <id>`.

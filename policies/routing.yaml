@@ -106,6 +106,12 @@ cooldowns:
   failures: 3
   window_seconds: 60
   cooldown_seconds: 300
+  # Advisory turns only: this many failures in a row, over any time and all task
+  # types, block the model for an hour; each failed retry doubles it, up to a day.
+  # A success clears it. 0 turns it off.
+  repeat_failures: 5
+  repeat_block_seconds: 3600
+  repeat_block_max_seconds: 86400
 
 # A/B policy experiment (advisory /route only). The second variant gets `split` of
 # experiment keys (the plugin sends its conversation key); each variant deep-merges

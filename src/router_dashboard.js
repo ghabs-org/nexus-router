@@ -154,7 +154,7 @@ function providers() {
 
 function lists() {
   $('fallbacks').replaceChildren(data.fallbacks.length ? table([['Chosen'], ['Answered by'], ['Turns', 'num']], data.fallbacks.map(f => h('tr', {}, h('td', { class: 'name' }, f.from), h('td', { class: 'name' }, f.to), h('td', { class: 'num' }, count(f.count))))) : empty('No turn was answered by a fallback.'));
-  $('cooldowns').replaceChildren(data.cooldowns.length ? table([['Model'], ['For'], ['Until', 'num']], data.cooldowns.map(c => h('tr', {}, h('td', { class: 'name' }, c.model), h('td', {}, task(c.scope)), h('td', { class: 'num' }, new Date(c.cooldown_until).toLocaleTimeString())))) : empty('None.'));
+  $('cooldowns').replaceChildren(data.cooldowns.length ? table([['Model'], ['For'], ['Until', 'num']], data.cooldowns.map(c => h('tr', {}, h('td', { class: 'name' }, c.model), h('td', {}, c.scope === '*' ? 'All tasks' : task(c.scope)), h('td', { class: 'num' }, new Date(c.cooldown_until).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))))) : empty('None.'));
   $('alerts').hidden = !data.alerts.length;
   $('alerts').replaceChildren(...data.alerts.map(text => h('li', {}, text)));
 }

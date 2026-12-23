@@ -234,20 +234,26 @@ def _valid_catalog(items) -> bool:
     return True
 
 
-def _observe_model_outcome(decision_id: str, success: bool) -> None:
-    """Feed the per-model circuit breaker from an advisory outcome."""
+def _observe_model_outcome(decision_id: str, success: bool, selected_skipped: bool = False) -> None:
+    """Feed the per-model circuit breaker from an advisory outcome.
+
+    ``selected_skipped``: the caller never ran the router's pick, so it earns no verdict.
+    """
     info = load_decision_info(decision_id)
     if not info or not info.get("selected_model"):
         return
     explain = info.get("explain") if isinstance(info.get("explain"), dict) else {}
     scope = (explain.get("classifier") or {}).get("effective_task_type") or info.get("task_type") or "general_chat"
     if info.get("fallback_used") and info.get("fallback_model"):
-        # The primary failed over; the turn's result belongs to the fallback.
-        cooldowns.record_failure(info["selected_model"], scope)
+        # The turn's result belongs to the fallback; the primary failed.
+        if not selected_skipped:
+            cooldowns.record_turn(info["selected_model"], scope, False)
         model = info["fallback_model"]
+    elif selected_skipped:
+        return
     else:
         model = info["selected_model"]
-    (cooldowns.record_success if success else cooldowns.record_failure)(model, scope)
+    cooldowns.record_turn(model, scope, success)
 
 
 # Optional shared secret. Unset = open (loopback-only deployments, tests). The desktop
@@ -784,6 +790,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             if not decision_id:
                 _json_response(self, 400, {"error": "decision_id required"})
                 return
+            skipped = body.get("selected_skipped") is True
 
             update_outcome(
                 decision_id=decision_id,
@@ -791,6 +798,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 latency_ms=body.get("latency_ms"),
                 fallback_used=bool(body.get("fallback_used", False)),
                 fallback_model=body.get("fallback_model"),
+                selected_skipped=skipped,
                 user_override=bool(body.get("user_override", False)),
                 user_override_model=body.get("user_override_model"),
                 input_tokens=body.get("input_tokens"),
@@ -798,7 +806,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 total_tokens=body.get("total_tokens"),
             )
             try:
-                _observe_model_outcome(decision_id, bool(body.get("success", True)))
+                _observe_model_outcome(decision_id, bool(body.get("success", True)), skipped)
             except Exception as exc:  # advisory accounting must not fail the outcome
                 print(f"[router] model cooldown update failed: {exc}", flush=True)
 

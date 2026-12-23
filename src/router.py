@@ -16,6 +16,7 @@ import random
 import uuid
 from collections import Counter
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
@@ -35,7 +36,7 @@ from .complexity import (
 from .escalation import is_correction
 from .health import load_provider_health
 from .scorer import score_models
-from .cooldowns import cooling_models
+from .cooldowns import blocked_models, cooling_models
 from .db import ensure_schema, load_model_stats, load_model_metadata, write_decision
 from .paths import ARTIFACTS_ROOT, REGISTRY_FILE, POLICIES_ROOT
 
@@ -207,7 +208,11 @@ class Router:
             live_registry = [m for m in live_registry if m.get("provider") in allowed]
 
         quota_awareness_cfg = (routing.get("scoring") or {}).get("quota_awareness") or None
-        scored = score_models(
+        # Cooldowns last minutes: a replay compares policies, not one moment's outage.
+        cooling = cooling_models(effective_classifier.task_type) if snapshot is None else set()
+        blocked = blocked_models() if snapshot is None else set()
+        score = partial(
+            score_models,
             classifier=effective_classifier,
             models=live_registry,
             provider_health=provider_health,
@@ -218,12 +223,18 @@ class Router:
             routing_policy=routing_policy,
             route_mode=normalized_route_mode,
             free_only=(free_only or normalized_route_mode == "free"),
-            # Cooldowns last minutes: a replay compares policies, not one moment's outage.
-            cooling_models=cooling_models(effective_classifier.task_type) if snapshot is None else set(),
             quota_awareness=quota_awareness_cfg,
             now=None if snapshot is None else snapshot["now"],
             low_quality_tolerance=complexity_cfg["low_quality_tolerance"] if complexity_explain else 0.0,
         )
+
+        def may_lead(s) -> bool:
+            return not s.excluded and getattr(provider_health.get(s.provider), "allow_primary", True)
+
+        scored = score(cooling_models=cooling | blocked)
+        if blocked and not any(map(may_lead, scored)):
+            # A model that failed hours ago is still a better answer than none.
+            scored = score(cooling_models=cooling)
 
         eligible = [s for s in scored if not s.excluded]
         excluded = [s for s in scored if s.excluded]
@@ -234,9 +245,7 @@ class Router:
                 "Check auth, quota, and model registry."
             )
 
-        primary_eligible = [
-            s for s in eligible if getattr(provider_health.get(s.provider), "allow_primary", True)
-        ]
+        primary_eligible = [s for s in eligible if may_lead(s)]
         if not primary_eligible:
             raise RuntimeError(
                 f"No eligible primary models for task_type={classifier.task_type!r}. "

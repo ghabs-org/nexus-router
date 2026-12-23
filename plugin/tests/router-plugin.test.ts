@@ -364,3 +364,14 @@ test("router calls carry the configured token and nothing when unset", () => {
   setRouterToken("   ");
   assert.deepEqual(routerHeaders(), {});
 });
+
+test("a model the account cannot use is a model failure, not a provider failure", () => {
+  for (const error of [
+    '404 copilot:fable-5.2: Execution failed: Model "claude-fable-5.2" is not available.',
+    "404 model_not_found",
+  ]) {
+    const failure = inferFailureFromRuntime({ success: false, error });
+    assert.deepEqual([failure.httpStatus, failure.errorType], [404, "model_not_found"], error);
+  }
+  assert.equal(inferFailureFromRuntime({ success: false, error: "503 service unavailable" }).errorType, "server");
+});

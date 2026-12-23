@@ -489,10 +489,13 @@ def update_outcome(
     input_tokens: Optional[int] = None,
     output_tokens: Optional[int] = None,
     total_tokens: Optional[int] = None,
+    selected_skipped: bool = False,
 ):
     """
     Record the outcome of a routing decision after the turn completes.
-    Also updates model_stats for the selected model.
+    Also updates model_stats: the model that answered gets the turn's result. After a
+    fallback the selected model counts as failed. It does not count at all when the
+    caller never ran it (``selected_skipped``).
     """
     conn = _connect()
     try:
@@ -539,16 +542,30 @@ def update_outcome(
             ),
         )
 
-        if row:
+        fell_back = bool(fallback_used and fallback_model)
+        if row and not selected_skipped:
             _update_model_stats(
                 conn,
                 model=row["selected_model"],
                 provider=row["selected_provider"],
                 task_type=row["task_type"],
                 routing_score=row["routing_score"],
+                success=success and not fell_back,
+                latency_ms=None if fell_back else latency_ms,  # the turn's time is not this model's
+                fallback_used=fallback_used,
+                user_override=user_override,
+            )
+        # Older plugins send a bare model name, which matches no catalog id.
+        if row and fell_back and "/" in fallback_model:
+            _update_model_stats(
+                conn,
+                model=fallback_model,
+                provider=fallback_model.split("/", 1)[0],
+                task_type=row["task_type"],
+                routing_score=None,
                 success=success,
                 latency_ms=latency_ms,
-                fallback_used=fallback_used,
+                fallback_used=False,
                 user_override=user_override,
             )
 

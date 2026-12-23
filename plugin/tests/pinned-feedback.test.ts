@@ -234,3 +234,58 @@ test("route calls and feedback cards report their outcome", async (t) => {
     { kind: "card", ok: false, channel: "telegram", detail: "bridge_http_502" },
   ]);
 });
+
+const backup = "cli-proxy/codex:gpt-6.3-astra";
+const failedReply = (errorMessage: string) => ({ success: true, messages: [{ role: "assistant", stopReason: "error", errorMessage }] });
+const outcomes = (f) => f.calls.filter(({ path }) => path === "/outcome").map(({ body }) => body);
+
+test("a model swapped out after a failure is reported as skipped, with the model that ran", async (t) => {
+  const f = fixture(t, "auto", { routeResponse: { ...route, fallbacks: [backup] } as MockRouteResponse });
+  await f.dispatch();
+  await f.invoke("before_model_resolve", { prompt: "compiled" });
+  await f.invoke("agent_end", failedReply("502 Bad Gateway"));
+
+  await f.dispatch();
+  assert.deepEqual(await f.invoke("before_model_resolve", { prompt: "second turn" }), {
+    providerOverride: "cli-proxy", modelOverride: "codex:gpt-6.3-astra",
+  });
+  await f.invoke("llm_output", { sessionId: pinned.sessionId, provider: "cli-proxy", model: "codex:gpt-6.3-astra" });
+  await f.invoke("agent_end", successfulReply);
+
+  const [first, second] = outcomes(f);
+  assert.deepEqual([first.success, first.fallback_used, first.selected_skipped], [false, false, undefined]);
+  assert.deepEqual([second.success, second.fallback_used, second.fallback_model, second.selected_skipped],
+    [true, true, backup, true]);
+});
+
+test("a runtime fallback is reported with its provider and not as skipped", async (t) => {
+  const f = fixture(t, "auto");
+  await f.dispatch();
+  await f.invoke("before_model_resolve", { prompt: "compiled" });
+  await f.invoke("llm_output", { sessionId: pinned.sessionId, provider: "openai", model: "gpt-6.3-astra" });
+  await f.invoke("agent_end", successfulReply);
+  const [outcome] = outcomes(f);
+  assert.deepEqual([outcome.fallback_used, outcome.fallback_model, outcome.selected_skipped],
+    [true, "openai/gpt-6.3-astra", undefined]);
+});
+
+test("a missing model blocks only itself, not its provider's other models", async (t) => {
+  const f = fixture(t, "auto", { routeResponse: {
+    ...route, selected_model: "cli-proxy/copilot:fable-5.2", selected_provider: "cli-proxy", fallbacks: [backup],
+  } as MockRouteResponse });
+  await f.dispatch();
+  await f.invoke("before_model_resolve", { prompt: "compiled" });
+  await f.invoke("agent_end", failedReply('404 Model "claude-fable-5.2" is not available.'));
+  await f.dispatch();
+  assert.deepEqual(await f.invoke("before_model_resolve", { prompt: "second turn" }), {
+    providerOverride: "cli-proxy", modelOverride: "codex:gpt-6.3-astra",
+  });
+});
+
+test("a shadow pick never ran, so its outcome is marked skipped", async (t) => {
+  const f = fixture(t, "off");
+  await f.dispatch();
+  await f.invoke("before_model_resolve", { prompt: "compiled" });
+  await f.invoke("agent_end", failedReply("502 Bad Gateway"));
+  assert.equal(outcomes(f)[0].selected_skipped, true);
+});

@@ -796,7 +796,7 @@ function buildFailedOverrideKeys(sessionKey, conversationKey, selectedModel, sel
     return Array.from(keys);
 }
 function failedOverrideScopeForReason(reason) {
-    return reason === "timeout" ? "model" : "both";
+    return reason === "timeout" || reason === "model_not_found" ? "model" : "both";
 }
 function rememberFailedOverride(sessionKey, conversationKey, selectedModel, selectedProvider, reason) {
     const now = Date.now();
@@ -866,6 +866,10 @@ function inferFailureFromRuntime(event) {
     const lowered = errorText.toLowerCase();
     if (event?.success) {
         return { shouldCooldownOverride: false };
+    }
+    // First, because the message quotes a model name that may contain any of the words below.
+    if (/\bmodel_not_found\b|\bmodel "[^"]+" is not available\b/.test(lowered)) {
+        return { httpStatus: 404, errorType: "model_not_found", shouldCooldownOverride: true };
     }
     if (lowered.includes("429") || lowered.includes("rate limit") || lowered.includes("too many requests") || lowered.includes("quota") || lowered.includes("capacity") || lowered.includes("no capacity available")) {
         const exhausted = lowered.includes("quota exceeded")
@@ -2155,12 +2159,14 @@ export default definePluginEntry({
                     console.warn("[nexus-router] router unavailable, using default model");
                 return;
             }
+            let skippedModel;
             const blockedOverride = getFailedOverrideBlock(ctx.sessionKey ?? sessionRef, conversationKey, decision.selected_model, decision.selected_provider);
             if (blockedOverride) {
                 const fallbackModel = chooseUnblockedFallback(decision.fallbacks, ctx.sessionKey ?? sessionRef, conversationKey);
                 if (fallbackModel) {
                     const fallbackOverride = splitSelectedModelRef(fallbackModel);
                     await debugLog(`[hook-result] source=${source} source_tag=${sourceTag} route=${finalMode} blocked model=${decision.selected_model} fallback=${fallbackModel} reason=${blockedOverride.reason}`);
+                    skippedModel = decision.selected_model;
                     decision = {
                         ...decision,
                         selected_model: fallbackModel,
@@ -2235,6 +2241,7 @@ export default definePluginEntry({
                     decisionId: decision.decision_id,
                     selectedModel: decision.selected_model,
                     selectedProvider: decision.selected_provider,
+                    skippedModel,
                     sessionKey: ctx.sessionKey,
                 });
             }
@@ -2285,14 +2292,14 @@ export default definePluginEntry({
                 const actualModel = last?.actualModel;
                 const actualProvider = last?.actualProvider;
                 const actualRef = toModelRef(actualProvider, actualModel);
-                const fallbackUsed = !!actualRef && actualRef !== pending.selectedModel;
+                const ranModel = actualRef ?? pending.selectedModel;
+                const fallbackUsed = ranModel !== (pending.skippedModel ?? pending.selectedModel);
                 const failure = inferFailureFromRuntime(event);
                 const outcomeProvider = actualProvider ?? pending.selectedProvider;
-                const outcomeModel = actualModel ?? pending.selectedModel;
                 const failedConversationKey = resolveConversationKeyForSession(pending.sessionKey)
                     ?? (pending.sessionKey ? buildConversationKeyFromContext({ sessionKey: pending.sessionKey }) : null);
                 if (failure.shouldCooldownOverride && !event.success) {
-                    rememberFailedOverride(pending.sessionKey ?? ctx.sessionKey, failedConversationKey, outcomeModel, outcomeProvider, failure.errorType ?? "unknown");
+                    rememberFailedOverride(pending.sessionKey ?? ctx.sessionKey, failedConversationKey, ranModel, outcomeProvider, failure.errorType ?? "unknown");
                 }
                 await fetch(`${routerUrl}/outcome`, {
                     method: "POST",
@@ -2302,7 +2309,9 @@ export default definePluginEntry({
                         success: event.success,
                         latency_ms: event.durationMs,
                         fallback_used: fallbackUsed,
-                        fallback_model: fallbackUsed ? actualModel : undefined,
+                        fallback_model: fallbackUsed ? ranModel : undefined,
+                        // The router's pick never ran, so this turn says nothing about it.
+                        selected_skipped: pending.shadowMode || (fallbackUsed && pending.skippedModel) ? true : undefined,
                         provider: outcomeProvider,
                         http_status: failure.httpStatus,
                         error_type: failure.errorType,
@@ -2331,7 +2340,7 @@ export default definePluginEntry({
                             explain: decision.explain,
                             classifier_source: decision.classifierSource,
                             reply_context_used: decision.replyContextUsed,
-                        }, decision.sourceTag, { shadowMode: true, actualModel: outcomeModel, messagePreview: decision.promptText, sessionKey: pending.sessionKey ?? ctx.sessionKey });
+                        }, decision.sourceTag, { shadowMode: true, actualModel: actualModel ?? pending.selectedModel, messagePreview: decision.promptText, sessionKey: pending.sessionKey ?? ctx.sessionKey });
                         if (!sent) {
                             await debugLog(`[feedback-card] shadow failed decision=${pending.decisionId} sender=${sender?.senderId ?? "bridge_only"}`);
                         }
