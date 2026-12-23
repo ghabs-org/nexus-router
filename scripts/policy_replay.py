@@ -61,7 +61,8 @@ def _input(row: dict) -> dict:
     explain = json.loads(row.get("explain_json") or "{}") or {}
     correction = (explain.get("classifier") or {}).get("correction_memory") or {}
     text = row.get("message_text") or ""
-    signals = PreSignals(**{k: int(row[k] or 0) if k == "estimated_tokens" else bool(row[k]) for k in SIGNALS})
+    signals = PreSignals(**{k: int(row[k] or 0) if k == "estimated_tokens" else bool(row[k]) for k in SIGNALS},
+                         message_length=len(text))  # not stored on the decision
     return {
         "classifier": {**{k: row[k] for k in CLASSIFIER}, "confidence": float(row["classifier_confidence"] or 0.0),
                        **{k: bool(row[k]) for k in ("needs_tools", "needs_vision", "needs_long_context")}},

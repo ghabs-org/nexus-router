@@ -85,6 +85,12 @@ scoring:
   quota_awareness:
     enabled: false
 
+  # Opt-in: a lighter model for short, plain messages. See docs/light-turns.md.
+  light_turns:
+    enabled: false
+    max_chars: 40
+    models: [openai/gpt-6.2-sol]
+
   fitted_weights:
     enabled: true
     min_samples_per_task: 40

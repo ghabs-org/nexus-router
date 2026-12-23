@@ -27,6 +27,7 @@ except ImportError:
     HAS_YAML = False
 
 from .types import ClassifierOutput, PreSignals, RoutingDecision
+from . import light_turns
 from .complexity import (
     ComplexitySignal,
     assess as assess_complexity,
@@ -152,6 +153,8 @@ class Router:
             signals = message_signals or (assess_complexity(message_text, pre_signals), is_correction(message_text))
             classifier, complexity_explain = _apply_complexity_signal(classifier, *signals, judged_by, complexity_cfg)
 
+        light_cfg = light_turns.resolve_config((routing.get("scoring") or {}).get("light_turns"))
+
         # 1. Determine effective route mode
         normalized_route_mode = str(route_mode or "auto").strip().lower()
         confidence_gate_threshold = _confidence_gate_threshold(routing)
@@ -259,6 +262,15 @@ class Router:
             provenance_mode=mode,
             routing_config=routing,
         )
+        lighter = None
+        if (light_cfg["enabled"] and normalized_route_mode in {"auto", "balanced"} and classifier_source != "explicit"
+                and (message_text or message_signals)):
+            turn = message_signals or (assess_complexity(message_text, pre_signals), is_correction(message_text))
+            if light_turns.is_light(light_cfg, effective_classifier.task_type, pre_signals, *turn):
+                lighter = light_turns.choose(light_cfg, primary, primary_eligible)
+        light_explain = {"from": primary.model_id, "to": lighter.model_id} if lighter else None
+        primary = lighter or primary
+
         ranked_for_fallbacks = [primary] + [
             s for s in eligible
             if s.model_id != primary.model_id and getattr(provider_health.get(s.provider), "allow_fallback", True)
@@ -289,6 +301,9 @@ class Router:
             )
         if bandit_reason:
             reason.append(bandit_reason)
+        if light_explain:
+            mechanisms.append("light_turn")
+            reason.append(f"short, plain message: '{primary.model_id}' instead of '{light_explain['from']}'")
         if confidence_gate_triggered:
             reason.append(
                 f"confidence gate fired (<{confidence_gate_threshold:.2f}); routed as '{effective_classifier.task_type}'"
@@ -340,6 +355,9 @@ class Router:
             decision.explain["complexity_signal"] = complexity_explain
             if complexity_explain["applied"]:
                 decision.explain["rules_triggered"].append("complexity_signal")
+        if light_explain:
+            decision.explain["light_turn"] = light_explain
+            decision.explain["rules_triggered"].append("light_turn")
         if correction:
             decision.explain["rules_triggered"].append("correction_memory")
             decision.explain["classifier"]["correction_memory"] = correction
