@@ -10,7 +10,7 @@ dist/
 build/
 .env
 venv/
-plugin/node_modules/
+plugin/node_modules
 artifacts/
 
 .test-state/
