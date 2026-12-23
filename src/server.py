@@ -742,7 +742,7 @@ class RouterHandler(BaseHTTPRequestHandler):
         except Exception as e:
             # No eligible model (e.g. none for the caller's allowed providers) is a
             # conflict the caller can act on, not a server fault.
-            no_model = isinstance(e, RuntimeError) and str(e).startswith("No eligible models")
+            no_model = isinstance(e, RuntimeError) and str(e).startswith("No eligible ")
             if not no_model:
                 traceback.print_exc()
             _json_response(self, 409 if no_model else 500, {"error": str(e)})

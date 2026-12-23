@@ -171,6 +171,14 @@ def test_http_route_rejects_bad_inputs_and_reports_no_eligible(http):
     assert conflict.status_code == 409 and "trace" not in conflict.json()
 
 
+def test_http_reports_fallback_only_providers_as_a_conflict(http):
+    with db._connect() as conn:
+        conn.execute("UPDATE providers SET enabled=1, status='enabled', allow_primary=0 WHERE provider='nvidia'")
+    conflict = explicit_route(http, allowed_providers=["nvidia"])
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["error"].startswith("No eligible primary models")
+
+
 def test_http_diagnostics_snapshot(http):
     cooldowns.record_failure("x/y", "coding")
     data = http.get("/diagnostics").json()

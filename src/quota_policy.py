@@ -1,7 +1,9 @@
 """Opt-in subscription and quota-aware ranking policy shared by router and CLI proxy.
 
-Off by default (`enabled: false`). Enable via `scoring.quota_awareness.enabled`,
-`cli_proxy.quota_awareness.enabled`, or `NEXUS_ROUTER_QUOTA_AWARENESS=1`.
+Off by default (`enabled: false`). Enable via `scoring.quota_awareness.enabled` or
+`cli_proxy.quota_awareness.enabled`. A value in routing.yaml always wins;
+`NEXUS_ROUTER_QUOTA_AWARENESS` only applies where the key is absent, so it is not
+a kill switch and does not enable the core router while routing.yaml says false.
 """
 
 from __future__ import annotations
