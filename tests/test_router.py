@@ -1545,6 +1545,7 @@ def test_router_applies_activated_fitted_weight_artifact(tmp_path, monkeypatch):
     routing = tmp_path / "routing.yaml"
     routing.write_text(
         "scoring:\n"
+        "  exploration: {enabled: false}\n"
         "  fitted_weights:\n"
         "    enabled: true\n"
         f"    artifact_path: {artifact}\n"
