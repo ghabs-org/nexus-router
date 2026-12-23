@@ -183,5 +183,5 @@ Record changed files, commands and results, unresolved risks, and any feature fl
   - Outcomes are credited to the model that ran. The plugin now sends the full model id and says when the router's pick never ran.
 - **Deployed on 2026-12-23** (`llm-cli-proxy`, new branch `develop`; `main` does not have it): a model the login may not use returns 404 `model_not_found` instead of 502. In the gateway log, runs whose only error was a 404 made one request.
 - **Rollback:** set `cooldowns.repeat_failures: 0` in `policies/routing.yaml` to turn off only the block. For the whole change, tag `nexus-router:rollback-20261223-dashboard` as `latest` and run `docker compose up -d nexus-router` in `deploy/`; revert `8b00a99` and restart `openclaw-gateway` for the plugin.
-- **Open:** restarting `llm-cli-proxy` always takes five minutes. `systemd/wait_idle.py` expects two idle threads, but the service has three, so it never sees the service as idle.
+- **Fixed afterwards:** `llm-cli-proxy` restarts always waited five minutes, because `systemd/wait_idle.py` did not count the session cleanup thread. Feedback cards failed because the plugin used agent names such as `lampo` as Telegram user ids; it now skips the card for senders that are not Telegram users.
 - **Next:** Phase 6. The open Phase 3 comparison still needs CLI and gateway traffic.

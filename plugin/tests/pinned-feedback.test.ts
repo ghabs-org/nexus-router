@@ -289,3 +289,13 @@ test("a shadow pick never ran, so its outcome is marked skipped", async (t) => {
   await f.invoke("agent_end", failedReply("502 Bad Gateway"));
   assert.equal(outcomes(f)[0].selected_skipped, true);
 });
+
+test("an agent peer gets no Telegram card and no failure is reported", async (t) => {
+  const f = fixture(t, "auto", { telegram: true });
+  const peer = { ...pinned, sessionKey: "agent:test:a2a:default:peer-1", senderId: "lampo", channelId: "a2a" } as typeof pinned;
+  await f.invoke("before_model_resolve", { prompt: "Compare the two approaches." }, peer);
+  await f.invoke("agent_end", successfulReply, peer);
+  assert.deepEqual(f.calls.map(({ path }) => path), ["/route", "/outcome"]);
+  assert.deepEqual(f.telegramMessages, []);
+  assert.deepEqual(f.events.filter((e) => e.kind === "card"), []);
+});

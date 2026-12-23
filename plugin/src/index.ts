@@ -708,6 +708,11 @@ function shouldSuppressFeedbackCardForText(messagePreview?: string): boolean {
   return false;
 }
 
+// Agent peers and web chat also have sender ids, but no Telegram chat to send a card to.
+function isTelegramUserId(senderId: string | undefined): senderId is string {
+  return /^(?:telegram:)?\d+$/.test(String(senderId ?? "").trim());
+}
+
 async function sendTelegramFeedbackCard(
   api: any,
   targetSenderId: string | undefined,
@@ -726,6 +731,11 @@ async function sendTelegramFeedbackCard(
   }
 
   if (shouldSuppressFeedbackCardForText(opts?.messagePreview)) {
+    return false;
+  }
+
+  if (!isTelegramUserId(targetSenderId)) {
+    await debugLog(`[feedback-card] skipped decision=${decisionId} reason=not_a_telegram_user`);
     return false;
   }
 
