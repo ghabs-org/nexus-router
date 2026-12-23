@@ -2230,7 +2230,7 @@ export default definePluginEntry({
                     sessionKey: ctx.sessionKey,
                 });
                 if (!sent) {
-                    await debugLog(`[feedback-card] failed decision=${decision.decision_id} sender=${sender?.senderId ?? "bridge_only"}`);
+                    await debugLog(`[feedback-card] not sent decision=${decision.decision_id} sender=${sender?.senderId ?? "bridge_only"}`);
                 }
             }
             const lastDecision = {

@@ -43,3 +43,8 @@ stronger model stays first in the fallbacks. Decisions record `explain.light_tur
 
 `complexity_signal` does not solve this: it rated 558 of 566 turns medium, so its quality band
 changed only 32 picks, whatever the tolerance.
+
+## Checking the result
+
+`python scripts/light_turn_report.py --days 7` compares the moved turns with all others:
+success, latency and your feedback. It only reads the database.

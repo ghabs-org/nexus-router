@@ -2545,7 +2545,7 @@ export default definePluginEntry({
         });
         if (!sent) {
           await debugLog(
-            `[feedback-card] failed decision=${decision.decision_id} sender=${sender?.senderId ?? "bridge_only"}`,
+            `[feedback-card] not sent decision=${decision.decision_id} sender=${sender?.senderId ?? "bridge_only"}`,
           );
         }
       }
