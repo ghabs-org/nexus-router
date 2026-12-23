@@ -62,15 +62,17 @@ python -m pytest -q
 
 ## Phase 3 — Complexity and escalation
 
-- [ ] Compare core, CLI and gateway classifiers and existing gateway escalation. Define a shared complexity signal where the inputs support it. Include examples ranging from typo correction to concurrency debugging and architecture design.
-- [ ] Evaluate repeated failed attempts, tool failures and explicit user corrections as escalation signals. Preserve context and respect provider-bound continuations. Bound retries, total elapsed time and incremental spend. Avoid replaying side-effecting tool calls.
-- [ ] Test simple and complex prompts within the same category, false escalation cases, retry exhaustion and pinned sessions. Compare routing quality, cost and latency against baseline before enabling changes.
+- [x] Compare core, CLI and gateway classifiers and existing gateway escalation. Define a shared complexity signal where the inputs support it. Include examples ranging from typo correction to concurrency debugging and architecture design.
+- [x] Evaluate repeated failed attempts, tool failures and explicit user corrections as escalation signals. Preserve context and respect provider-bound continuations. Bound retries, total elapsed time and incremental spend. Avoid replaying side-effecting tool calls.
+- [x] Test simple and complex prompts within the same category, false escalation cases, retry exhaustion and pinned sessions.
+- [x] Compare routing quality, cost and latency against baseline before enabling changes: core router.
+- [ ] The same comparison for the CLI proxy and gateway. Blocked until they have recorded traffic; keep their flags off until then.
 
 ## Phase 4 — Policy replay and regression checks
 
-- [ ] Build on dry runs, stored explanations, `scripts/golden_route_eval.py` and `tests/golden_route_set.json`. Replay identical sanitized inputs against current and candidate policies using fixed catalog and health snapshots.
-- [ ] Report route changes by task, estimated cost, latency, quality and fallback rate where data supports them. Separate observations from estimates and mark unavailable outcomes. Historical requests alone cannot establish how an untried model would have performed.
-- [ ] Verify deterministic results and no writes to production decisions, pins, feedback or health. Add automated comparisons for catalog, benchmark and scoring changes. Document thresholds before enforcing them.
+- [x] Build on dry runs, stored explanations, `scripts/golden_route_eval.py` and `tests/golden_route_set.json`. Replay identical sanitized inputs against current and candidate policies using fixed catalog and health snapshots.
+- [x] Report route changes by task, estimated cost, latency, quality and fallback rate where data supports them. Separate observations from estimates and mark unavailable outcomes. Historical requests alone cannot establish how an untried model would have performed.
+- [x] Verify deterministic results and no writes to production decisions, pins, feedback or health. Add automated comparisons for catalog, benchmark and scoring changes. Document thresholds before enforcing them.
 
 ## Phase 5 — Unified dashboard
 
@@ -129,3 +131,37 @@ Record changed files, commands and results, unresolved risks, and any feature fl
 - **Coverage boundary:** Local mock upstreams, isolated SQLite databases, fixed clocks, and synthetic registries only. Live providers were not tested.
 - **Feature flags / rollback:** Off by default via `scoring.quota_awareness.enabled: false`, `cli_proxy.quota_awareness.enabled` (unset/false), and `NEXUS_ROUTER_QUOTA_AWARENESS=0`. Roll back by keeping those flags false or reverting the Phase 2 diff.
 - **Unresolved risks:** Reset-window recovery requires upstream quota collectors to populate `quota_reset_at` / `reset_at` in snapshots. No live redeploy or commit performed yet. Ready to resume at Phase 3 (Complexity and escalation).
+
+### Phase 1–2 verification (2026-12-23)
+
+- The suite reproduced at `3975bb8`: `500 passed`.
+- **Fixed:** when every eligible provider had `allow_primary=0`, `/route` returned HTTP 500 instead of 409. The server matched only the text `No eligible models`, and Phase 2 added `No eligible primary models`.
+- **Corrected note:** `NEXUS_ROUTER_QUOTA_AWARENESS` is not a kill switch. A value in `routing.yaml` always wins, and the shipped file sets `enabled: false`, so the variable has no effect on the core router.
+- **Corrected note:** Phase 1 and 2 are committed and live. The `nexus-router-1` image was built on 2026-12-22 00:14 UTC with identical `router.py`, `scorer.py` and `cli_proxy.py`.
+- **Exceptions to "unchanged when disabled":** `allow_primary` and `allow_fallback` now apply in the core router, and an elapsed `quota_reset_at` clears an exhausted quota, both regardless of the flag. Neither changes a live route today: only `subscription` has `allow_primary=0` and it has no core models, and no provider has a reset time recorded.
+- **Do not enable `quota_awareness` as it stands.** Replaying 627 recorded decisions changed 93% of routes, lowered the mean benchmark by up to 0.089 in the worst task, and multiplied mean estimated cost by about 27 (from $0.0005 to $0.014 per turn). Three thresholds fail. The cause is the sort in `score_models`: with the flag on, composite score ranks first and the task benchmark only breaks ties, so the flag does much more than react to quota. Restore benchmark priority there, or accept the change deliberately, before enabling it. `openai/*` is priced by API tariff, which overstates cost if that provider runs on a subscription.
+
+### Phase 3 handoff (2026-12-23)
+
+- **Scope completed:** a shared complexity signal, escalation signals, and opt-in use of both in the core router, CLI proxy and gateway. Details and settings are in `docs/complexity-and-escalation.md`.
+- **Main finding:** the local model reported its own confidence as complexity. Of 157 stored turns it called `high`, 155 had no textual sign of difficulty. In the other direction, 11 turns that the shared signal rates `high` had been stored as `low` (7) or `medium` (4).
+- **Changed files:** new `src/complexity.py`, `src/escalation.py`; `src/router.py`, `src/scorer.py`, `src/cli_classifier.py`, `src/cli_proxy.py`, `src/gateway.py`, `src/gateway_classifier.py`, `src/server.py`, `src/quota_policy.py` (docstring), `src/schema.sql` (one index on `cli_proxy_turns.session`); tests `test_complexity.py`, `test_escalation.py`, `test_router_v2.py` and `fixtures/complexity_examples.json`.
+- **Comparison with baseline (core, 627 recorded decisions):** corrected levels alone change no routes, because benchmark order already decides. Adding `low_quality_tolerance: 0.05` changes 41 routes (6.5%) with no measurable cost saving and at most 0.003 lower estimated quality. There is no evidence yet for enabling it.
+- **Not compared:** the CLI proxy has four recorded turns and the gateway has no local traffic, so their promotion and advice paths have only mock coverage.
+- **Feature flags / rollback:** `scoring.complexity_signal.enabled`, `cli_proxy.complexity_routing.enabled`, `cli_proxy.escalation.enabled`, gateway `classifier.use_complexity` and `escalation_signals.enabled`. All default to off, and `policies/routing.yaml` is unchanged. Remove the key or revert the diff to roll back.
+- **Unresolved risks:** correction and failure patterns are heuristic, and turns without reported usage do not count toward the token bound.
+
+### Phase 4 handoff (2026-12-23)
+
+- **Scope completed:** `scripts/policy_replay.py`, documented in `docs/policy-replay.md`. `Router(snapshot=...)` runs on frozen state and never opens the database.
+- **Changed files:** new `scripts/policy_replay.py`, `tests/test_policy_replay.py`, `docs/policy-replay.md`; `src/router.py` and `src/scorer.py` accept a fixed clock.
+- **Automated comparisons:** the tests cover a catalog, a benchmark and a scoring change, exact repetition, an unchanged database, and the absence of message text.
+- **Limits:** the baseline reproduces only 14% of the recorded picks over 60 days, because policy, health and callers' own model lists have changed. Outcomes were available for about 12% of inputs. Thresholds are untuned and not enforced anywhere.
+- **Next:** Phase 5 (Unified dashboard) is the first item that can be worked on. The open Phase 3 comparison needs CLI and gateway traffic first.
+
+### Verification for Phases 3–4
+
+- Full suite: `615 passed` of 615 collected, run as two parallel shards with separate state roots and a shorter poll interval for the local test servers.
+- Three timing-sensitive tests failed in earlier runs while another job overloaded the host (load average 12 on two cores): `test_connect_failure_and_response_timeout_trip_circuit`, `test_slow_jev_still_persists_a_route_for_feedback` and `test_cold_local_classifier_does_not_block_a_route`. All three pass in the final run. Their time limits are tight, so expect failures on a busy machine.
+- Six deliberate defects, one at a time in a private copy, each failed at least one new test.
+- Local mock upstreams and a read-only copy of the live database only. No live provider was called, nothing was committed or deployed.

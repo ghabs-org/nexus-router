@@ -9,16 +9,16 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import httpx
 import yaml
 
-from . import cooldowns, db
+from . import complexity, cooldowns, db, escalation
 from .cli_adapters import UnsupportedConversion, convert_request, convert_response, convert_stream
-from .cli_classifier import CallCategory, CliPayloadClassifier
+from .cli_classifier import CallCategory, CliPayloadClassifier, opening_text
 from .db import load_providers
 from .health import load_provider_health
 from .health_updater import observe_turn_outcome
@@ -251,6 +251,13 @@ class CliProxy:
                         "reset_grace_score", "soon_reset_hours", "long_reset_hours"):
                 if key in qa_cfg:
                     cls._parse_float(qa_cfg, key, 0.0, minimum=0.0)
+        complexity_cfg = config.get("complexity_routing")
+        if complexity_cfg is not None and (
+            not isinstance(complexity_cfg, dict) or set(complexity_cfg) - {"enabled"}
+            or type(complexity_cfg.get("enabled", False)) is not bool
+        ):
+            raise ValueError("cli_proxy.complexity_routing takes only a boolean enabled")
+        escalation.resolve_config(config.get("escalation"), "cli_proxy.escalation")
         return config, providers, routes, max_pins, pin_ttl
 
     def _apply(self, config):
@@ -416,6 +423,78 @@ class CliProxy:
         """Configured order, unless quota-aware or learned mode reorders targets."""
         targets, scores, _ = self._ordered_with_meta(category)
         return targets, scores
+
+    # ── Opt-in promotion to the planning route ───────────────────────────────
+
+    def _main_order(self, candidates, source, pinned=None):
+        """Native protocol first, then the session's pin, with fallback-only providers last."""
+        # Preserve native schema/cache breakpoints ahead of conversions.
+        ordered = sorted(candidates, key=lambda t: source not in self.providers[t.provider].get("protocols", []))
+        if pinned:
+            ordered = [pinned] + [t for t in ordered if t != pinned]
+        # Protocol preference and session pins must never promote a fallback-only
+        # provider into slot zero, where the primary health gate would skip it.
+        if ordered:
+            controls = load_providers(list({t.provider for t in ordered}))
+            ordered.sort(key=lambda t: not controls.get(t.provider, {}).get("allow_primary", 1))
+        return ordered
+
+    def _promoted(self, classification, body, source):
+        """MAIN_EXECUTION moved to the MAIN_PLANNING route, or the classification unchanged.
+
+        Two opt-in reasons: a new session opens with a demanding task, or a pinned one
+        keeps failing. The client resends its history, so context survives the move and
+        nothing is replayed. Provider-bound sessions never move.
+        """
+        by_complexity = (self.config.get("complexity_routing") or {}).get("enabled", False)
+        cfg = escalation.resolve_config(self.config.get("escalation"))
+        if classification.category != CallCategory.MAIN_EXECUTION or not (by_complexity or cfg["enabled"]):
+            return classification
+
+        def promote(reason):
+            return replace(classification, category=CallCategory.MAIN_PLANNING, reason=reason)
+
+        with self.lock:
+            self._expire()
+            pin = self.pins.get(classification.session)
+        history = self._db("SELECT created_at, reason, input_tokens, output_tokens FROM cli_proxy_turns "
+                           "WHERE session=? AND category IN ('MAIN_PLANNING','MAIN_EXECUTION') ORDER BY id",
+                           (classification.session,), fetch=True)
+        if pin is None:
+            if (by_complexity and not history and not escalation.provider_bound(body)
+                    and complexity.assess(opening_text(body)).level == "high"):
+                return promote("complexity:high")
+            return classification
+        if not history:
+            return classification  # no record of this session: its bounds cannot be checked
+        last = history[-1]["reason"] or ""
+        spent = [row for row in history if (row["reason"] or "").startswith("escalation:")]
+        if pin.category == CallCategory.MAIN_PLANNING:
+            # Hold a promotion; a pin the client's own planning phase made is not ours to keep.
+            if last.startswith("complexity:"):
+                return promote("complexity:held")
+            if last.startswith("escalation:"):
+                within = (len(spent) < cfg["max_turns"]
+                          and time.time() - spent[0]["created_at"] < cfg["max_elapsed_seconds"]
+                          and sum((r["input_tokens"] or 0) + (r["output_tokens"] or 0) for r in spent) < cfg["max_extra_tokens"])
+                if cfg["enabled"] and within:
+                    return promote("escalation:held")
+                if escalation.provider_bound(body):
+                    return promote("escalation:held_provider_bound")
+            return classification
+        if not cfg["enabled"] or spent:
+            return classification  # at most one escalation per session
+        signals = escalation.read(body)
+        reason = signals.reason(cfg)
+        if reason and not signals.provider_bound and self._stronger_available(pin.target, source):
+            return promote(f"escalation:{reason}")
+        return classification
+
+    def _stronger_available(self, current, source):
+        """Whether a healthy planning target ranks ahead of the one the session is on."""
+        route = self._main_order(self._ordered(CallCategory.MAIN_PLANNING)[0], source)
+        ahead = route[:route.index(current)] if current in route else route
+        return any(self._healthy(t, fallback=i > 0, category=CallCategory.MAIN_PLANNING) for i, t in enumerate(ahead))
 
     def _healthy(self, target, fallback=False, category=None):
         # Reload on every candidate attempt: provider controls/cooldown changes
@@ -610,6 +689,7 @@ class CliProxy:
             asyncio.run(self._forward(handler, body, path, classification))
         else:
             with guard:
+                classification = self._promoted(classification, body, PATHS[path])
                 asyncio.run(self._forward(handler, body, path, classification))
 
     @staticmethod
@@ -671,17 +751,9 @@ class CliProxy:
         category = classification.category
         # Learned order only reorders new assignments; an existing pin still goes first.
         candidates, _ = self._ordered_for(classification)
-        if main:
-            # Preserve native schema/cache breakpoints ahead of conversions.
-            candidates.sort(key=lambda t: source not in self.providers[t.provider].get("protocols", []))
         pinned = bool(main and pin and pin.category == classification.category)
-        if pinned:
-            candidates = [pin.target] + [t for t in candidates if t != pin.target]
-        # Protocol preference and session pins must never promote a fallback-only
-        # provider into slot zero, where the primary health gate would skip it.
-        if main and candidates:
-            controls = load_providers(list({t.provider for t in candidates}))
-            candidates.sort(key=lambda t: not controls.get(t.provider, {}).get("allow_primary", 1))
+        if main:
+            candidates = self._main_order(candidates, source, pin.target if pinned else None)
         # Responses server-side continuations cannot move across providers/models.
         continuation = bool(body.get("previous_response_id"))
         if continuation:

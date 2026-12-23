@@ -298,6 +298,7 @@ CREATE TABLE IF NOT EXISTS cli_proxy_turns (
 );
 CREATE INDEX IF NOT EXISTS idx_cli_turns_created_at ON cli_proxy_turns(created_at);
 CREATE INDEX IF NOT EXISTS idx_cli_turns_target ON cli_proxy_turns(target, created_at);
+CREATE INDEX IF NOT EXISTS idx_cli_turns_session ON cli_proxy_turns(session);
 
 -- Enterprise gateway state. Identities are hashes; prompts and credentials are never stored.
 CREATE TABLE IF NOT EXISTS gateway_task_pins (

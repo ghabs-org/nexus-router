@@ -25,6 +25,15 @@ def text_blocks(value) -> str:
     return ""
 
 
+def opening_text(payload: dict) -> str:
+    """The first user message: the same on every turn of a session that resends its history."""
+    items = payload.get("messages") or payload.get("input") or []
+    if isinstance(items, str):
+        return items
+    return next((text_blocks(m.get("content", "")) for m in items
+                 if isinstance(m, dict) and m.get("role") == "user"), "")
+
+
 @dataclass(frozen=True)
 class CliClassification:
     category: CallCategory

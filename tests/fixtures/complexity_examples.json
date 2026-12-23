@@ -1,0 +1,23 @@
+[
+  {"id": "typo", "task": "coding", "level": "low", "text": "Fix the typo in the README title"},
+  {"id": "rename", "task": "coding", "level": "low", "text": "Rename getUser to fetchUser in this file"},
+  {"id": "bump", "task": "coding", "level": "low", "text": "Bump the version to 2.4.1"},
+  {"id": "typo_it", "task": "coding", "level": "low", "text": "Correggi il refuso nel titolo della pagina"},
+  {"id": "translate", "task": "fast_utility", "level": "low", "text": "Translate this sentence into Italian: the train is late"},
+  {"id": "lookup", "task": "fast_utility", "level": "low", "text": "What time is it in Tokyo?"},
+  {"id": "definition", "task": "reasoning", "level": "low", "text": "What is a mutex?"},
+  {"id": "definition_it", "task": "reasoning", "level": "low", "text": "Cos'è una race condition?"},
+  {"id": "trivial_on_deep_topic", "task": "coding", "level": "low", "text": "Fix the typo in the deadlock section of the docs"},
+  {"id": "plain_feature", "task": "coding", "level": "medium", "text": "Add a --json flag to the export command"},
+  {"id": "refactor", "task": "coding", "level": "medium", "text": "Refactor the date parser so it returns None on bad input"},
+  {"id": "wide_rename", "task": "coding", "level": "medium", "text": "Rename the User class across all services"},
+  {"id": "shopping_list", "task": "general_chat", "level": "medium", "text": "Put these on the list:\n- milk\n- eggs\n- bread\n- butter\n- rice"},
+  {"id": "short_followup", "task": "general_chat", "level": "medium", "text": "yes, do it"},
+  {"id": "concurrency", "task": "coding", "level": "high", "text": "Debug an intermittent deadlock between the writer threads and the flush timer"},
+  {"id": "concurrency_it", "task": "coding", "level": "high", "text": "Trova la causa radice della corsa critica nel pool di connessioni"},
+  {"id": "race_after_rename", "task": "coding", "level": "high", "text": "Rename the lock helper and then fix the race condition in the pool"},
+  {"id": "root_cause", "task": "coding", "level": "high", "text": "Find the root cause of the memory leak in the ingest worker"},
+  {"id": "architecture", "task": "reasoning", "level": "high", "text": "Design a multi-region event ingestion platform and compare the storage approaches"},
+  {"id": "architecture_it", "task": "reasoning", "level": "high", "text": "Progetta un sistema di code distribuito per i pagamenti"},
+  {"id": "migration_perf", "task": "coding", "level": "high", "text": "Migrate the orders table with zero downtime and remove the write bottleneck"}
+]

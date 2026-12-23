@@ -12,7 +12,7 @@ from urllib.parse import urlparse, parse_qs
 
 import yaml
 
-from . import db
+from . import db, escalation as escalation_signals
 from .cli_adapters import UnsupportedConversion
 from .cli_proxy import BACKGROUND, CliProxy, UsageTap
 from .gateway_auth import GatewayAuth
@@ -46,6 +46,7 @@ class GatewayProxy(CliProxy):
         self.policies = {"messages": self.policy}
         for wire, profiles in config.get("protocol_profiles", {}).items():
             self.policies[wire] = GatewayPolicy({**config, "profiles": profiles})
+        self.escalation = escalation_signals.resolve_config(config.get("escalation_signals"), "escalation_signals")
         self.state = GatewayState(config)
         self.credentials = VertexCredentials()
         targets = list(self.policy.targets)
@@ -96,7 +97,14 @@ class GatewayProxy(CliProxy):
         else:
             from .gateway_economics import order
             result = order(result, body, policy, wire, pin is not None)
-        result = replace(result, explanation={**result.explanation, "wire":wire})
+        # A pin carries its explanation forward; a suggestion belongs to one turn only.
+        explanation = {k: v for k, v in result.explanation.items() if k != "escalation_suggested"}
+        if self.escalation["enabled"] and pin and not ticket and result.profile in {"utility", "standard"}:
+            # Advice only. Changing profile still takes the caller's explicit, bounded ticket.
+            suggested = escalation_signals.read(request_body).reason(self.escalation)
+            if suggested:
+                explanation["escalation_suggested"] = suggested
+        result = replace(result, explanation={**explanation, "wire":wire})
         for choice in result.choices:
             target = policy.targets[choice["target"]]
             if wire not in self.providers[target.provider].get("protocols", []):
@@ -210,8 +218,11 @@ class GatewayProxy(CliProxy):
 
     def _extra_headers(self, classification, target):
         choice = next(c for c in classification.choices if c["target"] == target.label)
-        return {"X-Nexus-Request-ID": classification.request_id, "X-Nexus-Profile": classification.profile, "X-Nexus-Effort": choice.get("effort", "model-default"),
-                "X-Nexus-Routing-Source": classification.explanation.get("source", "unknown")}
+        headers = {"X-Nexus-Request-ID": classification.request_id, "X-Nexus-Profile": classification.profile, "X-Nexus-Effort": choice.get("effort", "model-default"),
+                   "X-Nexus-Routing-Source": classification.explanation.get("source", "unknown")}
+        if classification.explanation.get("escalation_suggested"):
+            headers["X-Nexus-Escalation-Suggested"] = classification.explanation["escalation_suggested"]
+        return headers
 
     def _record_turn(self, classification, target, pinned, errors, status=None, latency_ms=None, usage=None, converted=False):
         self.state.record(classification, target, status, latency_ms, usage)

@@ -112,6 +112,7 @@ def score_models(
     cooling_models: Optional[set[str]] = None,
     quota_awareness: Optional[dict] = None,
     now: Optional[datetime] = None,
+    low_quality_tolerance: float = 0.0,
 ) -> list[ModelScore]:
     """
     Score all candidate models and return a ranked list.
@@ -123,6 +124,8 @@ def score_models(
         learned_stats:   Dict of model_id → stats from DB
         policy_weights:  Optional weight override (from routing.yaml)
         routing_policy:  Optional routing policy dict (for preference ordering)
+        low_quality_tolerance: On low-complexity turns, models this close to the best
+                         task benchmark tie on quality and rank by composite score
 
     Returns:
         List of ModelScore sorted by total_score descending.
@@ -329,6 +332,7 @@ def score_models(
             classifier.task_type,
             learned_stats,
             preference_cfg,
+            now,
         )
         learned = round(max(0.0, min(1.0, learned + model_preference_bump)), 4)
 
@@ -393,7 +397,7 @@ def score_models(
             + eco_score * weights["eco"]
         )
 
-        latency_component = _latency_objective_score(ph)
+        latency_component = _latency_objective_score(ph, now)
         turn_latency = _turn_latency_score(model_id, classifier.task_type, learned_stats)
         if turn_latency is not None:
             observed, samples, median_ms = turn_latency
@@ -536,11 +540,23 @@ def score_models(
                 s.model_id,
             ))
         else:
+            best = max(s.benchmark_score for s in eligible if s.benchmark_score is not None)
+            band = low_quality_tolerance if classifier.complexity == "low" else 0.0
+
+            def _evidence(s: ModelScore) -> float:
+                if s.benchmark_score is None:
+                    return -1.0
+                return best if band > 0 and s.benchmark_score >= best - band else s.benchmark_score
+
+            if band > 0:
+                for score in eligible:
+                    if score.benchmark_score is not None and best - band <= score.benchmark_score < best:
+                        score.score_mechanisms.append("low_complexity_band")
             # Published task evidence beats static preference and cold-start priors.
             # All hard exclusions above still apply; exhausted quota drops to the back.
             eligible.sort(key=lambda s: (
                 (s.component_scores or {}).get("quota_penalty", 0.0) >= 1.0,
-                -(s.benchmark_score if s.benchmark_score is not None else -1.0),
+                -_evidence(s),
                 -s.total_score,
                 s.model_id,
             ))
@@ -641,7 +657,7 @@ def _turn_latency_score(model_id: str, task_type: str, learned_stats: dict) -> O
     return round(1.0 / (1.0 + median_ms / task_median_ms), 4), int(entry["samples"]), median_ms
 
 
-def _latency_objective_score(provider_health: Optional[ProviderHealth]) -> float:
+def _latency_objective_score(provider_health: Optional[ProviderHealth], now: Optional[datetime] = None) -> float:
     if not provider_health:
         return 0.55
 
@@ -658,7 +674,7 @@ def _latency_objective_score(provider_health: Optional[ProviderHealth]) -> float
     if freshness_source:
         try:
             seen_at = datetime.fromisoformat(freshness_source)
-            age = datetime.now(timezone.utc) - seen_at
+            age = (now or datetime.now(timezone.utc)) - seen_at
             if age > timedelta(hours=LATENCY_OBJECTIVE_STALE_HOURS):
                 return 0.35
             if age > timedelta(minutes=LATENCY_OBJECTIVE_FRESH_MINUTES):
@@ -886,6 +902,7 @@ def _model_preference_bump(
     task_type: str,
     learned_stats: dict[str, dict],
     preference_cfg: dict,
+    now: Optional[datetime] = None,
 ) -> tuple[float, dict[str, object]]:
     # Feedback is always enabled; preference_cfg always has 'enabled': True from score_models.
     # Guard: if somehow called with an empty/disabled cfg, apply sensible defaults.
@@ -916,7 +933,7 @@ def _model_preference_bump(
     if last_feedback_at is None:
         decay_factor = 1.0
     else:
-        age_days = max(0.0, (datetime.now(timezone.utc) - last_feedback_at).total_seconds() / 86400.0)
+        age_days = max(0.0, ((now or datetime.now(timezone.utc)) - last_feedback_at).total_seconds() / 86400.0)
         decay_factor = max(0.0, 1.0 - min(age_days / decay_days, 1.0))
 
     sample_factor = min(1.0, samples / max(min_samples * 3, 1))

@@ -491,3 +491,13 @@ Fresh automatic tasks can opt into quality-gated estimated-cost ordering with
 short-lived cache hints. Explicit bounded escalation and feedback APIs are also
 available, including MCP escalation. `/dashboard` provides caller-scoped routing,
 usage and reservation visibility. See [setup, safety boundaries and verification](docs/gateway-controls.md).
+
+## Complexity, escalation and policy replay
+
+Opt-in flags let the core router, CLI proxy and gateway use a shared complexity signal
+and react to repeated failures. All are off by default. See
+[settings, bounds and limits](docs/complexity-and-escalation.md).
+
+`scripts/policy_replay.py` compares two routing policies on recorded inputs without
+calling models or writing to the router database. See
+[snapshots, report and thresholds](docs/policy-replay.md).
