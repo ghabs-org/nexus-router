@@ -120,6 +120,8 @@ rm -rf "$CANDIDATE_ONNX"
 $PYTHON_BIN scripts/export_router_classifier_onnx.py \
   --checkpoint-dir "$CHECKPOINT_DIR" \
   --onnx-dir "$CANDIDATE_ONNX"
+# Before the evaluation, so the gate judges the model that will run.
+$PYTHON_BIN scripts/compact_router_classifier.py "$CANDIDATE_ONNX" "$CANDIDATE_ONNX"
 
 EVAL_REPORT="$REPORT_DIR/classifier-eval-$(date -u +%F).json"
 set +e

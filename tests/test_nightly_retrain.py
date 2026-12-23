@@ -34,7 +34,10 @@ def night(tmp_path):
         assert done.returncode == 0, done.stdout + done.stderr
         ran = steps.read_text().split()
         assert "fit_scoring_weights" in ran and "feedback_calibration_report" in ran
-        return "train_router_classifier" in ran
+        if "train_router_classifier" in ran:  # the gate must judge the model that would run
+            assert ran.index("export_router_classifier_onnx") < ran.index("compact_router_classifier") < ran.index("eval")
+            return True
+        return False
     return run
 
 

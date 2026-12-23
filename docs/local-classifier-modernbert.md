@@ -69,6 +69,25 @@ python scripts/export_router_classifier_onnx.py \
   --onnx-dir artifacts/router-classifier/onnx
 ```
 
+Then store the weights in 8 bits. The nightly job does this before its evaluation:
+
+```bash
+python scripts/compact_router_classifier.py SOURCE_DIR TARGET_DIR
+```
+
+Measured on 2026-12-23 with the 109 held-out messages, 2 cores:
+
+| | Full | Compact |
+|---|---|---|
+| Correct | 86 | 86 (105 answers identical) |
+| Macro F1 | 0.5677 | 0.5663 |
+| File | 599 MB | 280 MB |
+| Memory | 648 MB | 391 MB |
+| Median CPU per message | 241 ms | 125 ms |
+
+The router container may not swap (`mem_limit` equals `memswap_limit`): with a third of it swapped
+out, the first message after an idle period took 43 seconds.
+
 Expected production usage later:
 
 1. build env fine-tunes ModernBERT and exports ONNX

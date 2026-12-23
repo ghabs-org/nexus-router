@@ -358,6 +358,10 @@ CREATE INDEX IF NOT EXISTS idx_rd_outcome         ON routing_decisions(outcome_s
 
 CREATE INDEX IF NOT EXISTS idx_phl_provider       ON provider_health_log(provider);
 CREATE INDEX IF NOT EXISTS idx_phl_observed_at    ON provider_health_log(observed_at);
+-- Every route looks up each provider's last success, error type and error message.
+CREATE INDEX IF NOT EXISTS idx_phl_provider_time  ON provider_health_log(provider, observed_at);
+CREATE INDEX IF NOT EXISTS idx_phl_failed         ON provider_health_log(provider, observed_at)
+  WHERE error_type IS NOT NULL OR http_status >= 400;
 
 -- ────────────────────────────────────────────────────────────────────────────
 -- Useful views

@@ -6,6 +6,10 @@ services:
     image: nexus-router:latest
     container_name: nexus-router-1
     restart: unless-stopped
+    # Equal limits forbid swap. A swapped-out classifier took 43 s to answer after an idle
+    # period; callers wait 3 s.
+    mem_limit: 1600m
+    memswap_limit: 1600m
     ports:
       - "127.0.0.1:7771:7771"
     volumes:
