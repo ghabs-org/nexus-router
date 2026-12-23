@@ -89,6 +89,7 @@ scoring:
   light_turns:
     enabled: true
     max_chars: 40
+    peer_max_chars: {lampo: 250}  # its hourly check is 234 characters
     models: [openai/gpt-6.2-sol]
 
   fitted_weights:

@@ -502,6 +502,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             route_mode = body.get("route_mode")
             source_type = body.get("source_type") or "standalone"
             source_tag = body.get("source_tag")
+            a2a_peer = body.get("a2a_peer")
             mode = body.get("mode")
             allowed_providers = body.get("allowed_providers")
             if allowed_providers is not None and (
@@ -713,6 +714,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 dry_run=dry_run,
                 available_models=available_models,
                 correction=correction,
+                a2a_peer=a2a_peer if isinstance(a2a_peer, str) else None,
             )
 
             local_bits = ""

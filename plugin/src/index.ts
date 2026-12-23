@@ -197,6 +197,11 @@ function directMessageChannel(sessionKey?: string): string | undefined {
   return /^agent:[^:]+:([a-z0-9_-]+):direct:/i.exec(sessionKey ?? "")?.[1]?.toLowerCase();
 }
 
+/** The A2A agent a session belongs to, from keys like `agent:main:a2a:default:direct:lampo:ctx-1`. */
+function a2aPeer(sessionKey?: string): string | undefined {
+  return /^agent:[^:]+:a2a:[^:]+:direct:([^:]+)/i.exec(sessionKey ?? "")?.[1]?.toLowerCase();
+}
+
 /**
  * Whether a direct-message turn arrived with the user's text, or null when the turn
  * says nothing about it. OpenClaw normally hands the text over in before_dispatch;
@@ -241,6 +246,7 @@ async function routeRequest(
   provenanceMode?: "route" | "shadow",
   freeFilter?: boolean,
   experimentKey?: string,
+  sessionKey?: string,
 ): Promise<RouteRequestResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -268,6 +274,7 @@ async function routeRequest(
         free_only: freeFilter ?? false,
         // Stable A/B assignment per conversation (router `experiment` config).
         experiment_key: experimentKey || undefined,
+        a2a_peer: a2aPeer(sessionKey),
       }),
       signal: controller.signal,
     });
@@ -1795,6 +1802,7 @@ export const __testHelpers = {
   enqueuePendingOutcome,
   peekPendingOutcome,
   shiftPendingOutcome,
+  a2aPeer,
   routerHeaders,
   setRouterToken,
   formatRouteInfo,
@@ -2468,7 +2476,7 @@ export default definePluginEntry({
       let finalCostProfile = firstPassCostProfile;
 
       if (routeMode === "auto") {
-        const autoResult = await routeRequest(routerUrl, routingText, firstPassCostProfile, timeoutMs, routeMode, conversationContext, shouldUseLlmClassifier, source, sourceTag, "route", freeFilter, conversationKey ?? undefined);
+        const autoResult = await routeRequest(routerUrl, routingText, firstPassCostProfile, timeoutMs, routeMode, conversationContext, shouldUseLlmClassifier, source, sourceTag, "route", freeFilter, conversationKey ?? undefined, ctx?.sessionKey);
         decision = autoResult.decision;
         if (!decision) {
           const failure = describeRouteRequestFailure(autoResult, timeoutMs);
@@ -2477,7 +2485,7 @@ export default definePluginEntry({
           return;
         }
       } else {
-        const directResult = await routeRequest(routerUrl, routingText, firstPassCostProfile, timeoutMs, routeMode, conversationContext, shouldUseLlmClassifier, source, sourceTag, "route", freeFilter, conversationKey ?? undefined);
+        const directResult = await routeRequest(routerUrl, routingText, firstPassCostProfile, timeoutMs, routeMode, conversationContext, shouldUseLlmClassifier, source, sourceTag, "route", freeFilter, conversationKey ?? undefined, ctx?.sessionKey);
         decision = directResult.decision;
         if (!decision) {
           const failure = describeRouteRequestFailure(directResult, timeoutMs);

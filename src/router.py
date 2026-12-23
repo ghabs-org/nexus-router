@@ -110,6 +110,7 @@ class Router:
         available_models: Optional[list] = None,
         correction: Optional[dict] = None,
         message_signals: Optional[tuple] = None,
+        a2a_peer: Optional[str] = None,
     ) -> RoutingDecision:
         """
         Route a request to the best available model.
@@ -129,6 +130,7 @@ class Router:
                            (correction_memory.Match.explain), recorded in reason/explain
             message_signals: (ComplexitySignal, is_correction) computed earlier, for
                            replays that no longer hold the message text
+            a2a_peer:      Name of the A2A agent that sent the message, if one did
 
         Returns:
             RoutingDecision with selected_model, fallbacks, score, reason
@@ -266,7 +268,7 @@ class Router:
         if (light_cfg["enabled"] and normalized_route_mode in {"auto", "balanced"} and classifier_source != "explicit"
                 and (message_text or message_signals)):
             turn = message_signals or (assess_complexity(message_text, pre_signals), is_correction(message_text))
-            if light_turns.is_light(light_cfg, effective_classifier.task_type, pre_signals, *turn):
+            if light_turns.is_light(light_cfg, effective_classifier.task_type, pre_signals, *turn, a2a_peer=a2a_peer):
                 lighter = light_turns.choose(light_cfg, primary, primary_eligible)
         light_explain = {"from": primary.model_id, "to": lighter.model_id} if lighter else None
         primary = lighter or primary

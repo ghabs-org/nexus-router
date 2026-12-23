@@ -63,6 +63,17 @@ def test_other_turns_keep_the_strong_model(route, change):
     assert "light_turn" not in route(**change).explain
 
 
+LONG = "please go through the whole plan for today and tell me more"
+PEERS = "{enabled: true, models: [lab-b/lighter], peer_max_chars: {Lampo: 100, broken: many}}"
+
+
+@pytest.mark.parametrize("text, peer, light", [
+    (LONG, "lampo", True), (LONG, "LAMPO", True), (LONG * 2, "lampo", False), (LONG, "codex", False), (LONG, "broken", False),
+    (LONG, None, False), ("find the race condition", "lampo", False), ("what's the plan?", "codex", True)])
+def test_a_named_agent_has_its_own_limit(route, text, peer, light):
+    assert ("light_turn" in route(text, policy=PEERS, a2a_peer=peer).explain) is light
+
+
 def test_a_much_weaker_model_is_never_used(route):
     assert route(policy="{enabled: true, models: [lab-c/weak]}").selected_model == LAB
     assert route(policy="{enabled: true, models: [lab-c/weak, lab-b/lighter]}").selected_model == "lab-b/lighter"

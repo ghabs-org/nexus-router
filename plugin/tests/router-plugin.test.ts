@@ -25,6 +25,7 @@ const {
   isConfiguredOwner,
   formatRouteInfo,
   formatDiagnostics,
+  a2aPeer,
   routerHeaders,
   setRouterToken,
   enqueuePendingOutcome,
@@ -409,4 +410,11 @@ test("without usable run ids, results follow the order of the turns", () => {
   assert.equal(shiftPendingOutcome("s", "run-9")?.decisionId, "b");
   enqueuePendingOutcome("s", turn("c", "id-from-one-hook"));
   assert.equal(shiftPendingOutcome("s", "id-from-the-other")?.decisionId, "c");
+});
+
+test("only sessions of an A2A agent name one", () => {
+  assert.equal(a2aPeer("agent:main:a2a:default:direct:Lampo:ctx-1"), "lampo");
+  assert.equal(a2aPeer("agent:main:telegram:direct:123"), undefined);
+  assert.equal(a2aPeer("agent:main:telegram:default:direct:lampo"), undefined);
+  assert.equal(a2aPeer(undefined), undefined);
 });

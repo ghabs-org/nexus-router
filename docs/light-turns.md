@@ -10,7 +10,13 @@ scoring:
     max_chars: 40               # 1 to 500, default 40
     max_quality_gap: 0.10       # 0 to 0.25, default 0.10
     models: [openai/gpt-6.2-sol]  # tried in this order
+    peer_max_chars: {lampo: 250}  # optional: a longer limit per A2A agent, 1 to 500
 ```
+
+`peer_max_chars` is for agents that send the same routine message again and again. `lampo` sent
+one 234-character check 213 times in 11 days, mostly to `gpt-6.3-astra`. Its longer messages keep
+the strong model, and every other condition below still applies. The OpenClaw plugin names the
+agent in `a2a_peer`.
 
 It applies only in `auto` and `balanced` mode, to general chat, coding, code review and
 reasoning. It leaves a turn alone when the message contains code, a file, a link or an image,
