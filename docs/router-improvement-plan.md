@@ -188,7 +188,7 @@ Record changed files, commands and results, unresolved risks, and any feature fl
 
 ### Phase 6 handoff (2026-12-23)
 
-- **Scope completed:** the map of shared logic, an end-to-end request deadline for the CLI proxy and gateway, and contract tests across the three paths. Not deployed.
+- **Scope completed:** the map of shared logic, an end-to-end request deadline for the CLI proxy and gateway, and contract tests across the three paths. Deployed on 2026-12-23 with the deadline off; rollback image `nexus-router:rollback-20261223-phase6`.
 - **Finding:** the gateway already extends the CLI proxy, so both share one health check and attempt loop. The core router and the wire paths agreed on all 12 shared provider and model states before any change. They differ in two on purpose: minimum health, and providers with no database row. `docs/shared-infrastructure.md` has the full map.
 - **Extracted:** only the rule for a switched-off provider, which was written out in five places (`db.provider_switched_off`). Nothing else was duplicated enough to justify moving it.
 - **Deadline:** `request_deadline_seconds` covers classification, waiting for the same session, and all attempts, up to the first answer bytes. Streams that have started are never cut. Running out returns 504.
