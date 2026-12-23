@@ -7,4 +7,4 @@ recursive-include policies *.yaml
 
 recursive-include tests/fixtures *.jsonl
 
-recursive-include src gateway_dashboard.*
+recursive-include src gateway_dashboard.* router_dashboard.*

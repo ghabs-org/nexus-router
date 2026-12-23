@@ -21,4 +21,4 @@ packages = ["nexus_router"]
 package-dir = {nexus_router = "src"}
 
 [tool.setuptools.package-data]
-nexus_router = ["schema.sql", "gateway.example.yaml", "gateway.codex.yaml", "gateway_dashboard.html", "gateway_dashboard.js", "gateway_dashboard.css"]
+nexus_router = ["schema.sql", "gateway.example.yaml", "gateway.codex.yaml", "gateway_dashboard.html", "gateway_dashboard.js", "gateway_dashboard.css", "router_dashboard.html", "router_dashboard.js", "router_dashboard.css"]

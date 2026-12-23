@@ -57,7 +57,9 @@ try:
 except Exception:  # pragma: no cover - never optional in practice (stdlib only)
     def classify_with_jev(*args, **kwargs):
         return None
+from . import dashboard
 from .health import load_provider_health
+from .http_helpers import asset_response
 from .health_updater import probe_all_providers, observe_turn_outcome
 from . import cooldowns, correction_memory
 from .db import ensure_schema, update_outcome, load_model_stats, record_feedback, record_plugin_event, set_route_mode_preference, get_route_mode_preference, load_decision_info
@@ -294,6 +296,9 @@ class RouterHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path in dashboard.ASSETS:
+            asset_response(self, *dashboard.ASSETS[path])
+            return
         if not _authorized(self, path):
             _json_response(self, 401, {"error": "unauthorized"})
             return
@@ -362,6 +367,9 @@ class RouterHandler(BaseHTTPRequestHandler):
                 _json_response(self, 200, {"items": load_recent_decisions(
                     source_type=first("source_type"), nexus_project=first("nexus_project"), limit=limit)})
 
+            elif path in {"/dashboard/data", "/dashboard/history", "/dashboard/decision"}:
+                self._dashboard(path)
+
             elif path == "/pricing":
                 from .pricing import pricing_table
                 _json_response(self, 200, pricing_table())
@@ -403,6 +411,29 @@ class RouterHandler(BaseHTTPRequestHandler):
             print(f"[router] GET {path} error: {e}")
             traceback.print_exc()
             _json_response(self, 500, {"error": str(e)})
+
+    def _dashboard(self, path: str) -> None:
+        from urllib.parse import parse_qs
+
+        query = {key: values[0] for key, values in parse_qs(urlparse(self.path).query or "").items()}
+        try:
+            if path == "/dashboard/decision":
+                found = dashboard.decision(query.get("id", ""))
+                _json_response(self, 200 if found else 404, found or {"error": "decision_not_found"})
+                return
+            try:
+                days, limit = int(query.get("days", 7)), int(query.get("limit", 25))
+            except ValueError:
+                raise dashboard.BadQuery("days and limit must be whole numbers") from None
+            caller = query.get("caller") or None
+            if path == "/dashboard/data":
+                data = dashboard.overview(days, caller, query.get("baseline") or None)
+            else:
+                data = dashboard.history(query.get("q", ""), caller, query.get("outcome") or None, days,
+                                         query.get("before") or None, limit)
+            _json_response(self, 200, data)
+        except dashboard.BadQuery as exc:
+            _json_response(self, 400, {"error": str(exc)})
 
     def do_POST(self):
         path = urlparse(self.path).path

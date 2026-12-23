@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Nexus Router</title>
+<link rel="stylesheet" href="/dashboard.css">
+<script src="/dashboard.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>Nexus Router</h1>
+    <p id="status" role="status">Loading</p>
+  </div>
+  <button id="refresh" type="button">Refresh</button>
+</header>
+
+<form id="login" hidden>
+  <label for="token">Router token</label>
+  <input id="token" type="password" autocomplete="off" required>
+  <button>Open dashboard</button>
+  <p class="note">Kept in this tab's memory only. Reloading the page clears it.</p>
+</form>
+
+<main id="content" hidden>
+  <form id="filters" aria-label="Filters">
+    <fieldset>
+      <legend>Period</legend>
+      <label><input type="radio" name="days" value="1"><span>24 hours</span></label>
+      <label><input type="radio" name="days" value="7" checked><span>7 days</span></label>
+      <label><input type="radio" name="days" value="30"><span>30 days</span></label>
+      <label><input type="radio" name="days" value="90"><span>90 days</span></label>
+    </fieldset>
+    <label class="field">Source <select id="caller"></select></label>
+    <label class="field">Compare cost with <select id="baseline"></select></label>
+  </form>
+
+  <ul id="alerts" hidden></ul>
+  <dl id="figures"></dl>
+
+  <section aria-labelledby="traffic-title">
+    <div class="head">
+      <h2 id="traffic-title">Turns routed</h2>
+      <ul id="legend"></ul>
+      <button id="traffic-toggle" type="button" class="quiet" aria-pressed="false">Show table</button>
+    </div>
+    <div id="traffic"></div>
+    <p class="note" id="traffic-note"></p>
+  </section>
+
+  <div class="pair">
+    <div class="column">
+    <section aria-labelledby="models-title"><h2 id="models-title">Models chosen</h2><div id="models" class="scroll" tabindex="0" role="region" aria-labelledby="models-title"></div></section>
+    <section aria-labelledby="providers-title"><h2 id="providers-title">Providers now</h2><div id="providers" class="scroll" tabindex="0" role="region" aria-labelledby="providers-title"></div><p class="note" id="providers-note"></p></section>
+    </div>
+    <div class="column">
+    <section aria-labelledby="tasks-title"><h2 id="tasks-title">Tasks</h2><div id="tasks" class="scroll" tabindex="0" role="region" aria-labelledby="tasks-title"></div></section>
+    <section aria-labelledby="fallbacks-title">
+      <h2 id="fallbacks-title">Fallbacks used</h2><div id="fallbacks"></div>
+      <h2 id="cooldowns-title">Models cooling down now</h2><div id="cooldowns"></div>
+    </section>
+    </div>
+  </div>
+
+  <section aria-labelledby="history-title">
+    <div class="head">
+      <h2 id="history-title">Decision history</h2>
+      <form id="search" role="search">
+        <label class="field">Find <input id="q" type="search" maxlength="100" placeholder="Model, task or id"></label>
+        <label class="field">Outcome
+          <select id="outcome">
+            <option value="">Any</option><option value="success">First try</option><option value="fallback">Used fallback</option>
+            <option value="failed">Failed</option><option value="unrecorded">Not recorded</option>
+          </select>
+        </label>
+      </form>
+    </div>
+    <div id="history" class="scroll" tabindex="0" role="region" aria-labelledby="history-title"></div>
+    <button id="more" type="button" hidden>Show older</button>
+    <p class="note">Message text is never shown or searched.</p>
+  </section>
+</main>
+<div id="tip" role="tooltip" hidden></div>
+</body>
+</html>

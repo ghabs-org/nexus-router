@@ -18,7 +18,7 @@ from .cli_proxy import BACKGROUND, CliProxy, UsageTap
 from .gateway_auth import GatewayAuth
 from .gateway_policy import GatewayPolicy, PolicyError
 from .gateway_state import GatewayState
-from .http_helpers import json_response
+from .http_helpers import asset_response, json_response
 from .vertex import VertexCredentials, prepare as prepare_vertex
 
 LOG = logging.getLogger("nexus.gateway")
@@ -271,17 +271,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             json_response(self, 200, {"status": "ok", "service": "nexus-router-gateway"})
             return
         if path in {"/dashboard", "/dashboard.js", "/dashboard.css"}:
-            from importlib.resources import files
             names={"/dashboard":("gateway_dashboard.html","text/html"),"/dashboard.js":("gateway_dashboard.js","text/javascript"),"/dashboard.css":("gateway_dashboard.css","text/css")}
-            name,mime=names[path]
-            content=files(__package__).joinpath(name).read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type",mime+"; charset=utf-8")
-            self.send_header("Content-Length",str(len(content)))
-            self.send_header("Cache-Control","no-store")
-            self.send_header("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-            self.send_header("X-Content-Type-Options","nosniff")
-            self.end_headers(); self.wfile.write(content)
+            asset_response(self, *names[path])
             return
         if not self.authenticate():
             return

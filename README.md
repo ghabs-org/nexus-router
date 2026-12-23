@@ -501,3 +501,9 @@ and react to repeated failures. All are off by default. See
 `scripts/policy_replay.py` compares two routing policies on recorded inputs without
 calling models or writing to the router database. See
 [snapshots, report and thresholds](docs/policy-replay.md).
+
+## Router dashboard
+
+`/dashboard` on the router shows traffic, success, cost estimates, provider health and a
+searchable decision history without message text. See
+[definitions, privacy and access](docs/dashboard.md).

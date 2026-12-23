@@ -76,9 +76,9 @@ python -m pytest -q
 
 ## Phase 5 — Unified dashboard
 
-- [ ] Extend the existing gateway dashboard to cover core and CLI traffic. Show provider health, cooldowns, quota, model distribution, task performance, cost estimates and fallback chains.
-- [ ] Add searchable decision history with caller scoping and redaction. Define the baseline used for savings estimates.
-- [ ] Verify aggregate totals against fixture records and test cross-caller isolation, empty data and stale metrics.
+- [x] Extend the existing gateway dashboard to cover core and CLI traffic. Show provider health, cooldowns, quota, model distribution, task performance, cost estimates and fallback chains.
+- [x] Add searchable decision history with caller scoping and redaction. Define the baseline used for savings estimates.
+- [x] Verify aggregate totals against fixture records and test cross-caller isolation, empty data and stale metrics.
 
 ## Phase 6 — Shared infrastructure and request deadlines
 
@@ -157,7 +157,6 @@ Record changed files, commands and results, unresolved risks, and any feature fl
 - **Changed files:** new `scripts/policy_replay.py`, `tests/test_policy_replay.py`, `docs/policy-replay.md`; `src/router.py` and `src/scorer.py` accept a fixed clock.
 - **Automated comparisons:** the tests cover a catalog, a benchmark and a scoring change, exact repetition, an unchanged database, and the absence of message text.
 - **Limits:** the baseline reproduces only 14% of the recorded picks over 60 days, because policy, health and callers' own model lists have changed. Outcomes were available for about 12% of inputs. Thresholds are untuned and not enforced anywhere.
-- **Next:** Phase 5 (Unified dashboard) is the first item that can be worked on. The open Phase 3 comparison needs CLI and gateway traffic first.
 
 ### Verification for Phases 3–4
 
@@ -165,3 +164,15 @@ Record changed files, commands and results, unresolved risks, and any feature fl
 - Three timing-sensitive tests failed in earlier runs while another job overloaded the host (load average 12 on two cores): `test_connect_failure_and_response_timeout_trip_circuit`, `test_slow_jev_still_persists_a_route_for_feedback` and `test_cold_local_classifier_does_not_block_a_route`. All three pass in the final run. Their time limits are tight, so expect failures on a busy machine.
 - Six deliberate defects, one at a time in a private copy, each failed at least one new test.
 - Local mock upstreams and a read-only copy of the live database only. No live provider was called, nothing was committed or deployed.
+
+### Phase 5 handoff (2026-12-23)
+
+- **Scope completed:** `/dashboard` on the router covers core and CLI traffic, with gateway totals. Definitions, privacy and access are in `docs/dashboard.md`. The gateway keeps its own per-caller page.
+- **Changed files:** new `src/dashboard.py`, `src/router_dashboard.{html,js,css}`, `tests/test_dashboard.py`, `docs/dashboard.md`; `src/server.py`, `src/http_helpers.py` and `src/gateway.py` (shared page helper), `pyproject.toml`, `MANIFEST.in`, `README.md`.
+- **Caller scoping:** the source filter is applied in every query and tested, but it is a reading aid. The router has one shared token and no caller identities, so anyone who can open the page can read every source.
+- **Savings baseline:** the same recorded tokens on one selectable model at its API tariff, default `anthropic/claude-opus-5-5`. Few turns qualify: 22 of 532 in the last 30 days had both tokens and a known price, because `openai/gpt-6.2-*` and `gpt-6.3-*` have no tariff.
+- **Access:** the live router has no `NEXUS_ROUTER_TOKEN`, so only the six dashboard paths may be proxied, for `GET` on the tailnet.
+- **Verification:** full suite `630 passed`. The page was also driven in a headless browser on a copy of the live database with message text removed: light, dark and phone widths, paging, search, row details, table view and source filter, with no console errors.
+- **Rollback:** the page adds no table, setting or routing change. Redeploy the previous image or revert the commit.
+- **Finding, not fixed:** some models are chosen often although they nearly always fail. In the last 30 days `cli-proxy/copilot:fable-5.2` succeeded in 3 of 28 recorded turns and `openrouter/owl-alpha` in 0 of 43. Benchmark order decides the pick, learned results weigh 5%, and the cooldown needs three failures within 60 seconds, which spread-out failures never reach.
+- **Next:** Phase 6. The open Phase 3 comparison still needs CLI and gateway traffic.
