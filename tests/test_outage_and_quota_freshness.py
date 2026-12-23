@@ -55,6 +55,13 @@ def test_a_failed_fallback_counts_for_the_provider_that_ran(store):
     assert failing() == {"backup": 3}
 
 
+def test_a_removed_model_is_not_an_outage(store):
+    store(0, 0, 0, model="lab/removed", minutes=5)
+    assert diagnostics._outages(NOW, {"lab/kept"}) == []
+    store(0, 0, 0, model="lab/kept", minutes=1)
+    assert [o["failures"] for o in diagnostics._outages(NOW, {"lab/kept"})] == [3]
+
+
 def snapshot(at, ratio=0.7):
     return {"provider": "openai", "auth": "ok", "quota_remaining_ratio": ratio, "collected_at": at.isoformat()}
 

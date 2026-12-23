@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 import yaml
 
@@ -141,8 +142,11 @@ def _openclaw_plugin(now: datetime) -> dict:
     return summary
 
 
-def _outages(now: datetime) -> list[dict]:
-    """Providers whose most recent turns all failed, counted for the model that ran."""
+def _outages(now: datetime, offered: Optional[set] = None) -> list[dict]:
+    """Providers whose most recent turns all failed, counted for the model that ran.
+
+    Models the router no longer offers do not count: removing them was the fix.
+    """
     try:
         with closing(db._connect()) as conn:
             rows = conn.execute(
@@ -154,6 +158,8 @@ def _outages(now: datetime) -> list[dict]:
         return []
     streaks, recovered = {}, set()
     for row in rows:
+        if offered and row["model"] not in offered:
+            continue
         provider = row["model"].split("/", 1)[0] if "/" in row["model"] else row["selected_provider"]
         if row["outcome_success"]:
             recovered.add(provider)
@@ -216,7 +222,7 @@ def collect(router=None, cli_proxy=None) -> dict:
     if last_check is None or now - last_check > STALE_HEALTH:
         warnings.append("provider health/quota not refreshed in the last hour (quota-sync timer?)")
 
-    outages = _outages(now)
+    outages = _outages(now, {m.get("id") for m in router._registry} if router is not None else None)
     warnings += [f"{o['provider']}: the last {o['failures']} turns all failed (since {_when(o['since'])})" for o in outages]
     for name in QUOTA_FEEDS:
         measured = _parse(health[name].quota_updated_at) if name in health else None
