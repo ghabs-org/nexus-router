@@ -22,6 +22,12 @@ PLUGIN_WINDOW = timedelta(hours=24)
 # their text means OpenClaw stopped calling the plugin's message hook (a gateway
 # restart fixes it); single card or route-call failures happen, so those need three.
 PLUGIN_STREAKS = {"message": 2, "card": 3, "route": 3}
+# A provider whose last turns all failed, within the window. On 60 days of history, three in
+# a row flagged only real outages, and the 35-hour one of 2026-12-17 after 71 minutes.
+OUTAGE_STREAK = 3
+OUTAGE_WINDOW = timedelta(hours=24)
+QUOTA_FEEDS = ("openai", "openai-codex")
+STALE_QUOTA = timedelta(hours=2)
 
 
 def _mtime(path: Path):
@@ -135,6 +141,28 @@ def _openclaw_plugin(now: datetime) -> dict:
     return summary
 
 
+def _outages(now: datetime) -> list[dict]:
+    """Providers whose most recent turns all failed, counted for the model that ran."""
+    try:
+        with closing(db._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT created_at, {db.MODEL_THAT_RAN} AS model, selected_provider, outcome_success "
+                "FROM routing_decisions WHERE outcome_success IS NOT NULL "
+                "AND COALESCE(NULLIF(mode, ''), 'route') = 'route' AND created_at >= ? ORDER BY created_at DESC",
+                ((now - OUTAGE_WINDOW).isoformat(),)).fetchall()
+    except sqlite3.Error:
+        return []
+    streaks, recovered = {}, set()
+    for row in rows:
+        provider = row["model"].split("/", 1)[0] if "/" in row["model"] else row["selected_provider"]
+        if row["outcome_success"]:
+            recovered.add(provider)
+        elif provider not in recovered:
+            streak = streaks.setdefault(provider, {"provider": provider, "failures": 0, "since": None})
+            streak.update(failures=streak["failures"] + 1, since=row["created_at"])
+    return [s for s in streaks.values() if s["failures"] >= OUTAGE_STREAK]
+
+
 def _correction_memory(now: datetime) -> dict:
     summary = correction_memory.summary()
     try:
@@ -188,6 +216,13 @@ def collect(router=None, cli_proxy=None) -> dict:
     if last_check is None or now - last_check > STALE_HEALTH:
         warnings.append("provider health/quota not refreshed in the last hour (quota-sync timer?)")
 
+    outages = _outages(now)
+    warnings += [f"{o['provider']}: the last {o['failures']} turns all failed (since {_when(o['since'])})" for o in outages]
+    for name in QUOTA_FEEDS:
+        measured = _parse(health[name].quota_updated_at) if name in health else None
+        if measured and now - measured > STALE_QUOTA:
+            warnings.append(f"{name} quota was last measured {_when(measured.isoformat())} (quota-collect timer?)")
+
     policies = _policies()
     warnings += [f"policy {name}: {state}" for name, state in policies.items() if state != "ok"]
     classifier = _classifier()
@@ -218,5 +253,6 @@ def collect(router=None, cli_proxy=None) -> dict:
         } if experiment.get("id") else None,
         "cli_proxy": cli_proxy.summary() if cli_proxy is not None else None,
         "openclaw_plugin": plugin,
+        "outages": outages,
         "correction_memory": _correction_memory(now),
     }

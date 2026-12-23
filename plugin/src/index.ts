@@ -85,6 +85,7 @@ interface LastRouteDecision {
 }
 
 interface PendingOutcome {
+  runId?: string;
   decisionId: string;
   selectedModel: string;
   selectedProvider: string;
@@ -952,6 +953,7 @@ function resetInMemoryRoutingState(): void {
   recentLastDecisionByConversation.clear();
   recentLastDecisionByDecisionId.clear();
   pendingOutcomeQueueBySessionId.clear();
+  runIdsMatch = false;
   recentRouteCacheBySession.clear();
   recentSenderBySession.clear();
   recentSenderByConversation.clear();
@@ -1274,22 +1276,42 @@ function enqueuePendingOutcome(sessionId: string, pending: PendingOutcome): void
   pendingOutcomeQueueBySessionId.set(sessionId, queue);
 }
 
-function peekPendingOutcome(sessionId: string): PendingOutcome | undefined {
-  const queue = pendingOutcomeQueueBySessionId.get(sessionId);
-  if (!queue?.length) return undefined;
-  return queue[0];
+// Set once a run id has matched, so an OpenClaw version that sends different ids to the
+// two hooks still gets its outcomes by queue order.
+let runIdsMatch = false;
+
+/** The queued turn a finished or running agent run belongs to. */
+function findPendingOutcome(queue: PendingOutcome[], runId?: string): number {
+  if (!runId) return 0;
+  const index = queue.findIndex((pending) => pending.runId === runId);
+  if (index >= 0) {
+    runIdsMatch = true;
+    return index;
+  }
+  // This run was not routed: another turn's entry must not take its result.
+  return runIdsMatch && queue[0]?.runId ? -1 : 0;
 }
 
-function shiftPendingOutcome(sessionId: string): PendingOutcome | undefined {
+function peekPendingOutcome(sessionId: string, runId?: string): PendingOutcome | undefined {
   const queue = pendingOutcomeQueueBySessionId.get(sessionId);
   if (!queue?.length) return undefined;
-  const first = queue.shift();
-  if (queue.length === 0) {
+  return queue[findPendingOutcome(queue, runId)];
+}
+
+/** Take the run's turn. Runs of one session follow each other, so older turns never ended. */
+function shiftPendingOutcome(sessionId: string, runId?: string): PendingOutcome | undefined {
+  const queue = pendingOutcomeQueueBySessionId.get(sessionId);
+  if (!queue?.length) return undefined;
+  const index = findPendingOutcome(queue, runId);
+  if (index < 0) return undefined;
+  const pending = queue[index];
+  const rest = queue.slice(index + 1);
+  if (rest.length === 0) {
     pendingOutcomeQueueBySessionId.delete(sessionId);
   } else {
-    pendingOutcomeQueueBySessionId.set(sessionId, queue);
+    pendingOutcomeQueueBySessionId.set(sessionId, rest);
   }
-  return first;
+  return pending;
 }
 
 function takeLastDecisionForConversation(conversationKey: string): LastRouteDecision | null {
@@ -1770,6 +1792,9 @@ function shouldAutoEscalate(confidence: number): boolean {
 }
 
 export const __testHelpers = {
+  enqueuePendingOutcome,
+  peekPendingOutcome,
+  shiftPendingOutcome,
   routerHeaders,
   setRouterToken,
   formatRouteInfo,
@@ -2342,6 +2367,7 @@ export default definePluginEntry({
         );
         if (!ctx.sessionId || !shadowDecision.decision_id) return;
         enqueuePendingOutcome(ctx.sessionId, {
+          runId: ctx.runId,
           decisionId: shadowDecision.decision_id,
           selectedModel: shadowDecision.selected_model,
           selectedProvider: shadowDecision.selected_provider,
@@ -2568,6 +2594,7 @@ export default definePluginEntry({
 
       if (ctx.sessionId && decision.decision_id) {
         enqueuePendingOutcome(ctx.sessionId, {
+          runId: ctx.runId,
           decisionId: decision.decision_id,
           selectedModel: decision.selected_model,
           selectedProvider: decision.selected_provider,
@@ -2592,7 +2619,7 @@ export default definePluginEntry({
     });
 
     api.on("llm_output", async (event: any, ctx: any) => {
-      const pending = peekPendingOutcome(event.sessionId);
+      const pending = peekPendingOutcome(event.sessionId, event.runId ?? ctx?.runId);
 
       const byDecisionId = pending?.decisionId
         ? recentLastDecisionByDecisionId.get(pending.decisionId)
@@ -2614,7 +2641,7 @@ export default definePluginEntry({
 
     api.on("agent_end", async (rawEvent: any, ctx: any) => {
       const event = normalizeAgentEndEvent(rawEvent);
-      const pending = ctx.sessionId ? shiftPendingOutcome(ctx.sessionId) : undefined;
+      const pending = ctx.sessionId ? shiftPendingOutcome(ctx.sessionId, rawEvent?.runId ?? ctx.runId) : undefined;
       await debugLog(
         `[hook-agent-end] sessionId=${String(ctx?.sessionId ?? "none")} pending=${pending ? pending.decisionId : "none"}`,
       );

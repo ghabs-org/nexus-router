@@ -20,6 +20,8 @@ Each snapshot can include:
 - latency_ms: optional latency sample
 - http_status: optional HTTP status sample
 - error_type: optional error label
+- quota_updated_at (or observed_at, collected_at): when the quota was measured; a snapshot
+  that is not newer than the last one applied is skipped, so a stopped collector shows
 - note: optional free-form note
 - source: optional source label for logging
 """
@@ -33,8 +35,8 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from .db import log_provider_observation
-from .health import record_observation
+from .db import load_provider_health_state, log_provider_observation
+from .health import _parse_iso8601, record_observation
 
 
 def _normalize_payload(payload: Any) -> list[dict[str, Any]]:
@@ -81,6 +83,13 @@ def _validate_optional_iso(value: Any, field: str) -> Optional[str]:
     return raw
 
 
+def _already_applied(provider: str, measured_at: str) -> bool:
+    """Applying one measurement twice would refresh the check time and fade recorded errors."""
+    applied = _parse_iso8601((load_provider_health_state([provider]).get(provider) or {}).get("quota_updated_at"))
+    measured = _parse_iso8601(measured_at)
+    return applied is not None and measured is not None and measured <= applied
+
+
 def sync_provider_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     provider = str(snapshot.get("provider", "")).strip()
     if not provider:
@@ -90,7 +99,10 @@ def sync_provider_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     quota_state = _derive_quota_state(snapshot)
     quota_remaining_ratio = snapshot.get("quota_remaining_ratio")
     quota_reset_at = _validate_optional_iso(snapshot.get("quota_reset_at") or snapshot.get("reset_at"), "quota_reset_at")
-    quota_updated_at = _validate_optional_iso(snapshot.get("quota_updated_at") or snapshot.get("observed_at"), "quota_updated_at")
+    quota_updated_at = _validate_optional_iso(snapshot.get("quota_updated_at") or snapshot.get("observed_at")
+                                              or snapshot.get("collected_at"), "quota_updated_at")
+    if quota_updated_at and _already_applied(provider, quota_updated_at):
+        return {"provider": provider, "skipped": "not newer than the last snapshot", "quota_updated_at": quota_updated_at}
     latency_ms = snapshot.get("latency_ms")
     http_status = snapshot.get("http_status")
     error_type = snapshot.get("error_type")
