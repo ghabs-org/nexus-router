@@ -1,5 +1,6 @@
 services:
   nexus-router:
+    cpu_shares: 10240 # go before tests and builds when the processor is busy (default 1024)
     build:
       context: ..
       dockerfile: Dockerfile
