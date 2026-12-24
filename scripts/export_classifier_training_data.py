@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -41,10 +43,15 @@ except ImportError:
     from local_classifier_labels import ROUTER_TASK_LABELS  # type: ignore
 
 VALID_LABELS = set(ROUTER_TASK_LABELS)
+ASSIGNMENTS_FILE = "split_assignments.json"
 
 
 def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _text_key(text: str) -> str:
+    return hashlib.sha256(_normalize_text(text).encode()).hexdigest()
 
 
 def _is_low_information_text(text: str) -> bool:
@@ -65,12 +72,19 @@ def split_stratified(
     *,
     eval_ratio: float = 0.15,
     seed: int = 42,
+    assignments: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """Deduplicate by normalized text and perform a stratified train/eval split.
 
     Labels with fewer than 2 samples stay in train so rare classes never appear
     exclusively in eval. Guarantees zero normalized-text overlap between splits.
+
+    ``assignments`` maps the hash of a text to "train" or "eval". Texts in it keep their side,
+    and new texts are added to it. Without that, each new batch of feedback moves texts between
+    the sides, and the live model is then scored on texts it was trained on.
     """
+    if assignments is None:
+        assignments = {}
     seen: set[str] = set()
     unique_rows: list[dict[str, object]] = []
     for row in rows:
@@ -89,14 +103,18 @@ def split_stratified(
     ratio = max(0.0, min(0.5, float(eval_ratio)))
 
     for label in sorted(by_label):
-        group = list(by_label[label])
-        random.Random(f"{seed}:{label}").shuffle(group)
-        if len(group) < 2 or ratio <= 0.0:
-            train_rows.extend(group)
-            continue
-        n_eval = max(1, min(len(group) - 1, int(round(len(group) * ratio))))
-        eval_rows.extend(group[:n_eval])
-        train_rows.extend(group[n_eval:])
+        group = by_label[label]
+        n_eval = 0
+        if len(group) >= 2 and ratio > 0.0:
+            n_eval = max(1, min(len(group) - 1, int(round(len(group) * ratio))))
+        n_eval -= sum(assignments.get(_text_key(str(row["text"]))) == "eval" for row in group)
+        new = [row for row in group if _text_key(str(row["text"])) not in assignments]
+        random.Random(f"{seed}:{label}").shuffle(new)
+        for index, row in enumerate(new):
+            assignments[_text_key(str(row["text"]))] = "eval" if index < n_eval else "train"
+        for row in group:
+            side = assignments[_text_key(str(row["text"]))]
+            (eval_rows if side == "eval" else train_rows).append(row)
 
     random.Random(seed).shuffle(train_rows)
     random.Random(seed + 1).shuffle(eval_rows)
@@ -115,6 +133,23 @@ def _write_jsonl(path: Path, records: list[dict[str, object]]) -> None:
     with path.open("w") as handle:
         for record in records:
             handle.write(json.dumps(record) + "\n")
+
+
+def _read_assignments(path: Path) -> dict[str, str]:
+    """A damaged file raises: starting over would put texts the live model has seen into eval."""
+    if not path.exists():
+        return {}
+    assignments = json.loads(path.read_text())
+    if not isinstance(assignments, dict) or not set(assignments.values()) <= {"train", "eval"}:
+        raise ValueError(f"{path}: expected text hashes mapped to 'train' or 'eval'")
+    return assignments
+
+
+def _write_assignments(path: Path, assignments: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(assignments, indent=0, sort_keys=True) + "\n")
+    os.replace(temporary, path)
 
 
 def export(
@@ -230,7 +265,11 @@ def export(
     split_info: dict[str, object] | None = None
     if split_dir is not None:
         split_root = Path(split_dir)
-        train_rows, eval_rows = split_stratified(records, eval_ratio=eval_ratio, seed=seed)
+        assignments = _read_assignments(split_root / ASSIGNMENTS_FILE)
+        train_rows, eval_rows = split_stratified(
+            records, eval_ratio=eval_ratio, seed=seed, assignments=assignments
+        )
+        _write_assignments(split_root / ASSIGNMENTS_FILE, assignments)
         train_path = split_root / "train.jsonl"
         eval_path = split_root / "eval.jsonl"
         summary_path = split_root / "split_summary.json"

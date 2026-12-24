@@ -144,3 +144,65 @@ def test_export_verified_only_recovers_corrections_and_dedupes(tmp_path, monkeyp
     eval_labels = {r["label"] for r in eval_rows}
     assert "code_review" not in eval_labels
     assert "fast_utility" not in eval_labels
+
+
+def test_new_feedback_never_moves_an_example_between_training_and_testing():
+    from scripts.export_classifier_training_data import split_stratified
+
+    rows = [{"text": f"example number {i}", "label": "coding" if i % 3 else "reasoning"} for i in range(300)]
+    assignments: dict[str, str] = {}
+    trained_on: set[str] = set()
+    tested_on: set[str] = set()
+    for count in (100, 101, 160, 300):
+        # The export lists the newest feedback first, so every row moves when some is added.
+        train, held_out = split_stratified(rows[:count][::-1], assignments=assignments)
+        assert len(train) + len(held_out) == count
+        assert abs(len(held_out) - count * 0.15) <= 1
+        trained_on |= {str(row["text"]) for row in train}
+        tested_on |= {str(row["text"]) for row in held_out}
+        assert not trained_on & tested_on
+
+
+def test_the_split_is_remembered_between_exports_without_storing_the_messages(tmp_path, monkeypatch):
+    import pytest
+    import src.db as db
+    import scripts.export_classifier_training_data as exporter
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "router.sqlite")
+    monkeypatch.setattr(db, "REGISTRY_FILE", tmp_path / "models.json")
+    db.ensure_schema()
+
+    def add(first, last):
+        conn = db._connect()
+        for i in range(first, last):
+            conn.execute(
+                "INSERT INTO routing_decisions (id, created_at, task_type, selected_model, selected_provider, message_text)"
+                " VALUES (?,?,?,?,?,?)",
+                (f"d{i}", f"2026-11-01T{i // 60:02}:{i % 60:02}:00Z", "coding", "p/a", "p", f"private message {i}"),
+            )
+            conn.execute(
+                "INSERT INTO route_feedback (id, created_at, decision_id, verdict) VALUES (?,?,?,?)",
+                (f"f{i}", "2026-11-02T00:00:00Z", f"d{i}", "correct"),
+            )
+        conn.commit()
+        conn.close()
+
+    def sides():
+        exporter.export(str(tmp_path / "all.jsonl"), verified_only=True, split_dir=tmp_path)
+        return [
+            {json.loads(line)["text"] for line in (tmp_path / name).read_text().splitlines()}
+            for name in ("train.jsonl", "eval.jsonl")
+        ]
+
+    add(0, 40)
+    train, held_out = sides()
+    add(40, 60)
+    later_train, later_held_out = sides()
+    assert train < later_train and held_out < later_held_out
+
+    saved = tmp_path / exporter.ASSIGNMENTS_FILE
+    assert len(json.loads(saved.read_text())) == 60
+    assert "private message" not in saved.read_text()
+    saved.write_text('{"abc": "maybe"}')
+    with pytest.raises(ValueError):
+        sides()

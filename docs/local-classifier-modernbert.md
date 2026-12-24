@@ -47,6 +47,10 @@ Prepare JSONL files under `artifacts/router-classifier/data/`:
 - `train.jsonl`
 - `eval.jsonl`
 
+The nightly export also keeps `split_assignments.json` there. It records, by the hash of each text,
+whether an example is for training or for testing, and that never changes. Keep this file: without it
+the next export draws a new test set, which would contain texts the live model was trained on.
+
 Then run:
 
 ```bash
