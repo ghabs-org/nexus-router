@@ -40,7 +40,7 @@ fi
 # Install build/retrain stack plus ONNX export packages (onnx + onnxscript for torch.onnx.export).
 "$VENV_DIR/bin/pip" install --quiet \
   --extra-index-url https://download.pytorch.org/whl/cpu \
-  -r "$ROOT_DIR/requirements.txt" \
+  -r "$ROOT_DIR/requirements-train.txt" \
   onnx \
   onnxscript
 
