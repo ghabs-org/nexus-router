@@ -929,10 +929,7 @@ def run(port: int = DEFAULT_PORT, host: str = "127.0.0.1"):
     router = _get_router()
     _get_cli_proxy()  # Validate interception configuration before accepting traffic.
     # Warm local inference and scoring before the health endpoint admits traffic.
-    try:
-        classify_with_local_model("Router startup warmup", PreSignals())
-    except Exception as exc:
-        print(f"Local classifier warmup failed: {type(exc).__name__}", flush=True)
+    classify_with_local_model("Router startup warmup", PreSignals())
     router.route(ClassifierOutput(task_type="general_chat"), dry_run=True)
     # Docker explicitly opts into 0.0.0.0; its published port stays loopback.
     server = ThreadingHTTPServer((host, port), RouterHandler)

@@ -268,14 +268,20 @@ def classify_with_local_model(
         return None
 
     try:
-        result = classifier.classify(
-            message,
-            pre_signals,
-            conversation_context=conversation_context,
-        )
-    except TypeError:
-        # Keep simple fakes and older custom classifier adapters compatible.
-        result = classifier.classify(message, pre_signals)
+        try:
+            result = classifier.classify(
+                message,
+                pre_signals,
+                conversation_context=conversation_context,
+            )
+        except TypeError:
+            # Keep simple fakes and older custom classifier adapters compatible.
+            result = classifier.classify(message, pre_signals)
+    except Exception as exc:
+        # The next classifier decides. An error here would fail every route.
+        print(f"Local classifier failed: {type(exc).__name__}", flush=True)
+        classifier._load_error = f"classification failed: {type(exc).__name__}"
+        return None
     if result is None:
         return None
 

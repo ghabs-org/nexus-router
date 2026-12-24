@@ -2,4 +2,4 @@ pyyaml>=6.0
 httpx>=0.27,<1
 numpy>=2.0.0
 onnxruntime>=1.20.0
-tokenizers>=0.20.0
+tokenizers>=0.20.0,<1 # 1.0 has no Tokenizer.encode
