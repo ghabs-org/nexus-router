@@ -36,7 +36,11 @@ class PilotServer:
         return envelope["result"]
 
     def check_server(self):
-        """The approved name, id and address must all belong to one server that is not the shared one."""
+        """The saved entry must have the approved id, name and address, and not the shared server's id.
+
+        The runtime id is the one Orca saved at pairing. It does not prove which program answers
+        on that address now.
+        """
         server = self.job["server"]
         require(server["name"] == SERVER)
         saved = self.result("environment", "show", "--environment", server["id"], "--json")["environment"]
@@ -55,7 +59,7 @@ class PilotServer:
         return token
 
     def compare_and_start(self, grant, binding, route):
-        """Not atomic: Orca cannot tie the account or task revision to the start."""
+        """Not atomic: Orca cannot tie the account or task text to the start."""
         issued, self.grant = self.grant, None
         require(self.dispatch is True and issued == (grant, binding, digest(route)))
         self.check_server()

@@ -67,8 +67,7 @@ def start(pilot, tmp_path, **options):  # noqa: F811
 
 
 @pytest.mark.parametrize("provider,model,agent", [
-    (p.CODEX, "primary", "codex"), (p.CLAUDE, "claude-model", "claude"),
-    (p.ANTIGRAVITY, "agy-model", "antigravity")])
+    (p.CODEX, "primary", "codex"), (p.CLAUDE, "claude-model", "claude")])
 def test_starts_the_exact_agent_once(pilot, orca, tmp_path, provider, model, agent):  # noqa: F811
     pilot.job["routes"] = [dict(provider=provider, model=model, account_alias=ALIASES[provider])]
     (tmp_path / "enabled.json").write_text(json.dumps(pilot.job))

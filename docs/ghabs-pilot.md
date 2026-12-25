@@ -23,7 +23,7 @@ bypass these gates.
 ## What was verified
 
 * Orca 1.4.319 worker-start help accepts task, caller, worktree, agent and model.
-  It does not expose a conditional launch matching an immutable task revision,
+  It does not expose a conditional launch matching a fixed task text,
   the effective permission set, the selected subscription account and a
   zero-overage policy. Task-list and account-list are separate observations.
   Those limits apply to the one Orca server all bots share. A separate server is
@@ -34,8 +34,10 @@ bypass these gates.
   ordinaryUsageAllowed, rateLimits, spendControlReached and reset windows.
   The installed schema describes ordinaryUsageAllowed as nullable. The
   [Codex App Server reference](https://developers.openai.com/codex/app-server/)
-  documents account/rateLimits/read and model/list. The reader accepts a
-  matching account, a Plus or Pro plan, explicit ordinary usage permission,
+  documents account/rateLimits/read and model/list. The reader first needs
+  account/read to report type chatgpt, the expected email and the same plan, and
+  asks again at the end. An API key sign-in has another type. It accepts
+  a Plus or Pro plan, explicit ordinary usage permission,
   an unambiguous Codex bucket and visible exact model. It limits observation
   lifetime to 60 seconds or the earliest reset. credits must be present with
   hasCredits and unlimited both false and no non-zero balance. The schema makes
@@ -52,7 +54,9 @@ bypass these gates.
   the Codex bucket is healthy. This is deliberate: the reader cannot tell which
   bucket the chosen model would use. An account that reports an extra bucket can
   never be admitted by this pilot.
-  spendControlReached false does not establish a hard overage prohibition.
+  individualLimit must be present and null. A value means that a spending limit,
+  and so paid use, was set up. spendControlReached false does not establish a hard
+  overage prohibition.
 * Copilot is excluded from this pilot by owner decision of 2026-12-25. Its
   reader was removed, so any route naming it is refused, whatever its quota says.
   This settles the review findings on paid use after an exhausted quota, token
@@ -63,21 +67,22 @@ bypass these gates.
   subscription_type, null for API keys, and extra_usage.is_enabled, which the
   [SDK reference](https://code.claude.com/docs/en/agent-sdk/typescript) says is
   false while usage credits cannot pay for requests. The reader needs that
-  explicit false, a Pro or Max plan, the exact model and all windows. An account
+  explicit false, a Pro or Max plan, the exact model and all windows. A full
+  window that this code does not know stops the pilot. The reply has no time
+  stamp. The SDK types say that model_scoped is absent in an answer from cached
+  data and is an empty list only when the usage endpoint itself answered. The
+  reader accepts that empty list as fresh and stops on everything else, so an
+  account with weekly limits per model is refused. An account
   without an extra_usage block, or with a window that has no reset time yet, is
   refused. The SDK marks get_usage as experimental. Router's own price list does
   not count anthropic as a flat-rate login, so the shared launcher still refuses
   Claude. The pilot relies on this reader instead of that list.
-* Antigravity CLI 1.6.4 has no documented schema for agy usage --json. The
-  [status line](https://antigravity.google/docs/cli/statusline) payload does
-  document email, plan_tier, model and quota, and the
-  [settings](https://antigravity.google/docs/cli/reference) document
-  useG1Credits, modelProvider and gcp. The reader needs useG1Credits written as
-  false, no API key or cloud project setting, plan_tier Pro (the only value the
-  documentation shows) and every quota bucket above zero. Nothing reports
+* Antigravity CLI 1.6.4 is refused and its reader was removed. The
+  [status line](https://antigravity.google/docs/cli/statusline) payload shows the
+  plan label and the quota, but not when the quota was fetched. Nothing reports
   whether the account is personal or a Workspace account, where paid use can
-  follow the quota without a pause. The owner must confirm that. The payload
-  shows when it was written, not when agy last fetched the quota.
+  follow the quota without a pause. It can come back when a documented reply shows
+  the time of the quota reading, the account type and that paid use is off.
 * OpenCode 2.6.7 is left out. It can use many providers and API keys, and its Go
   subscription has a "Use balance" option that pays beyond the limits; its CLI
   help shows no command that reports the plan or that option.
@@ -90,10 +95,9 @@ bypass these gates.
 
 | Provider | Shown by the reader | Owner must confirm |
 |---|---|---|
-| Codex | account, Plus or Pro, allowance left, no credits now | credit_auto_top_up_off |
-| Claude | account, Pro or Max, no API key, allowance left, usage credits off | nothing |
-| Antigravity | account, Pro label, no API key setting, allowance left, credits off in the CLI | personal_google_account, paid_ai_pro_plan, ai_credit_overages_off |
-| Copilot, OpenCode, others | refused | - |
+| Codex | ChatGPT sign-in, account, Plus or Pro, allowance left, no credits now, no individual limit | credit_auto_top_up_off |
+| Claude | account, Pro or Max, no API key, fresh allowance left, usage credits off | usage_credits_off, usage_credit_auto_reload_off |
+| Copilot, Antigravity, OpenCode, others | refused | - |
 
 No reader has been run against a real account. Providers are tried in the
 approved order. Only a full window moves on to the next one. Missing, unclear or
@@ -107,22 +111,33 @@ Owner confirmations live in confirmations.json (mode 0600) in the state root.
 They are checked before the usage read and again just before the start:
 
 ```json
-{"openai-codex": {"account_alias": "first", "confirmed": ["credit_auto_top_up_off"],
+{"pilot-server": {"server_id": "<saved server id>",
+  "settings": {"agentPermissionDefault": "ask", "agentPermissionOverrides": {},
+    "nativeChatPermissionMode": "ask", "nativeChatResumeWorkOnRestart": false,
+    "nativeChatAutoContinueAfterUsageLimit": false, "automaticAccountSwitching": false},
+  "date": "2026-12-25T12:00:00+00:00", "expires": "2026-12-28T12:00:00+00:00"},
+ "openai-codex": {"account_alias": "first", "confirmed": ["credit_auto_top_up_off"],
   "date": "2026-12-25T12:00:00+00:00", "expires": "2026-12-28T12:00:00+00:00"}}
 ```
 
-The alias must match the approved route. A confirmation lasts at most seven days.
-It records what the owner said. It is not proof.
+The alias must match the approved route and the server id the approved server. A
+confirmation lasts at most seven days. It records what the owner said. It is not
+proof.
+
+permissions_sha256 in the approval must be the hash of exactly the settings above,
+PERMISSIONS in src/ghabs_pilot.py. Orca 1.4.319 has no command that shows
+settings, and the start receipt does not name the permission mode, so nothing
+measures them. A new Orca profile has full access and automatic resume switched on.
 
 ## Two routes to a real launch
 
 Neither route is available today, and real dispatch stays disabled.
 
 1. The Orca server all bots share. Here new Orca host support is required: an
-   admission operation that pins the account, permissions and task revision, as
+   admission operation that pins the account, permissions and task text, as
    described in the next section.
 2. A separate Orca server for the pilot, with its own ORCA_USER_DATA_PATH and its
-   own HOME, reached with worker-start --on. The owner approved preparing this
+   own Linux user, reached with worker-start --on. The owner approved preparing this
    route on 2026-12-25. See [the server guide](ghabs-pilot-server.md).
 
 src/ghabs_pilot_server.py is the adapter for the second route. It has only been
@@ -130,14 +145,16 @@ tested against a fake orca command. It starts nothing unless its caller passes
 dispatch=True. No code here does that, and no CLI option exists. The approval
 names the server and its saved id. Before each step the adapter checks that this
 id has the name ghabs-pilot, the single address ws://127.0.0.1:6790 and a runtime
-id that differs from the shared server's. It then runs worker-start --on once,
+id that differs from the shared server's. That runtime id was saved at pairing and
+does not prove which program answers now. It then runs worker-start --on once,
 with the exact agent and model and with no retry option. A failed, unclear or
 interrupted start uses up the attempt and needs a person.
 
 Limits of the second route:
 
-* Nobody has run it. Whether the separate HOME really isolates agent accounts and
-  settings is untested, and so is the receipt a remote start returns.
+* Nobody has run it. Whether the separate user works with Orca is untested, and so
+  is the receipt a remote start returns. The guide lists what that user can still
+  read and reach.
 * It is not atomic. The account, permissions or task could change between the last
   check and the start. Paid use must therefore be off at the provider itself.
 * A trusted source for the task snapshot and the usage reads is still missing.
@@ -154,9 +171,9 @@ a trusted host implementation and a clock returning UTC epoch seconds. A
 trusted operator would opt in for one new task by installing a 0600 regular
 enabled.json matching the job fixture in tests/test_ghabs_pilot.py. The
 approval expires within five minutes. It must come from an independent review
-of the task text, caller, run, task revision, workspace identity, permissions,
-model, account aliases and pilot server. Only Ghabs and the providers above are
-accepted. The file is separate from orca_worker's general approval format.
+of the task text (by hash, as Orca tasks have no revision), caller, run,
+workspace identity, permissions, model, account aliases and pilot server. Only
+Ghabs and the providers above are accepted. The file is separate from orca_worker's general approval format.
 
 The host must derive the snapshot independently from an authenticated Ghabs
 caller and authoritative task and permission records, including the actual
