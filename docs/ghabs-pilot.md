@@ -11,7 +11,8 @@ d=$(mktemp -d /var/tmp/ghabs-check.XXXXXX)
 CODEX_HOME="$d" codex app-server generate-json-schema --out "$d/schema"
 python -m src.ghabs_pilot preflight --state "$d/unused" --schema "$d/schema"
 # Expected exit 2, dispatch disabled, approval absent, usage fields present.
-python -m pytest -q tests/test_ghabs_pilot.py tests/test_ghabs_pilot_server.py tests/test_orca_worker.py
+python -m pytest -q tests/test_ghabs_pilot.py tests/test_ghabs_pilot_server.py \
+  tests/test_ghabs_pilot_usage.py tests/test_orca_worker.py
 ```
 
 Remove the disposable directory afterwards. Never use a disposable directory
@@ -38,8 +39,8 @@ bypass these gates.
   account/read to report type chatgpt, the expected email and the same plan, and
   asks again at the end. An API key sign-in has another type. It accepts
   a Plus or Pro plan, explicit ordinary usage permission,
-  an unambiguous Codex bucket and visible exact model. It limits observation
-  lifetime to 60 seconds or the earliest reset. credits must be present with
+  an unambiguous Codex bucket and visible exact model. A reading
+  is valid for 60 seconds, and no window may reset in that time. credits must be present with
   hasCredits and unlimited both false and no non-zero balance. The schema makes
   credits nullable, so null counts as unavailable and stops admission.
   rateLimitReachedType is optional in the JSON schema, but the generated
@@ -86,10 +87,8 @@ bypass these gates.
 * OpenCode 2.6.7 is left out. It can use many providers and API keys, and its Go
   subscription has a "Use balance" option that pays beyond the limits; its CLI
   help shows no command that reports the plan or that option.
-* Provider read adapters consume results in memory. An integration must supply
-  trusted, bounded, uncached connections pinned to the same identities as
-  launch. No actual account entitlement, model access or billing policy was
-  established. Neither a simulated host nor a private approval file proves it.
+* No actual account entitlement, model access or billing policy was established.
+  Neither a simulated host nor a private approval file proves it.
 
 ## Providers
 
@@ -99,7 +98,7 @@ bypass these gates.
 | Claude | account, Pro or Max, no API key, fresh allowance left, usage credits off | usage_credits_off, usage_credit_auto_reload_off |
 | Copilot, Antigravity, OpenCode, others | refused | - |
 
-No reader has been run against a real account. Providers are tried in the
+No reader has been run against a real program or account. Providers are tried in the
 approved order. Only a full window moves on to the next one. Missing, unclear or
 paid evidence stops the pilot and never selects another provider.
 
@@ -129,6 +128,39 @@ PERMISSIONS in src/ghabs_pilot.py. Orca 1.4.319 has no command that shows
 settings, and the start receipt does not name the permission mode, so nothing
 measures them. A new Orca profile has full access and automatic resume switched on.
 
+## The two readers
+
+The supervisor starts both. A worker never does. Both were tested against fake
+programs only, and neither runs while the start switch is off.
+
+* **Task reader**, read_task in src/ghabs_pilot_server.py. It runs two commands on
+  the shared server: orchestration task-list for one run and dispatch-show for one
+  task. It returns the task id, run, state, whether any dispatch exists and the
+  SHA-256 of the text. Orca 1.4.319 returns the text of every task in that run, so
+  the text is in the supervisor's memory for a moment. It is never returned or logged.
+  The state must be ready and no dispatch may exist.
+* **Usage reader**, src/ghabs_pilot_usage.py. One process per read, as the Linux user
+  ghabs-pilot, with an empty working folder, 20 seconds and 1 MiB of output. It refuses
+  any environment variable except HOME, PATH and LANG, a readable real home, extra
+  groups, and a Codex config with another address, provider or key. It never opens
+  a credential file. The provider's own program does that to sign its requests.
+  The expected email comes from /etc/ghabs-pilot/accounts.json, which only root can
+  write. The email is the check because the usage reply's accountId is shown nowhere
+  else to the owner. That id must still be present.
+
+For Codex it starts codex app-server and can send only initialize, account/read,
+account/rateLimits/read and model/list, plus the initialized notice that the
+protocol requires. A request from the server, or any sign of a thread or turn,
+ends the read. For Claude it can send only the initialize and get_usage control
+requests and never a user message. It stays switched off (CLAUDE_START_SHOWN_FREE)
+until someone has shown that starting Claude Code makes no model request.
+
+The usage reader prints one line: provider, account alias, included, limited or
+stopped, a fixed reason code and the time. The supervisor checks that line and
+appends it to pilot.log (mode 0600) in the state root. Nothing else is logged. A
+reading is valid for 60 seconds, and a window that resets within that time stops
+the pilot.
+
 ## Two routes to a real launch
 
 Neither route is available today, and real dispatch stays disabled.
@@ -157,7 +189,9 @@ Limits of the second route:
   read and reach.
 * It is not atomic. The account, permissions or task could change between the last
   check and the start. Paid use must therefore be off at the provider itself.
-* A trusted source for the task snapshot and the usage reads is still missing.
+* The readers have never run against the real programs. The task reader confirms
+  only the task, its run, state and text. Caller, workspace and model are fixed by
+  the start command.
 * --item cannot be combined with --on, so a worker started this way cannot be
   linked to a bot's item by worker-start.
 * Other bots could still see that server. A saved pairing is listed for everyone

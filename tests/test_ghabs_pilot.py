@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from src import ghabs_pilot as p
+from src import ghabs_pilot as p, ghabs_pilot_usage as u
 
 NOW = 1800000000
 ALIASES = {p.CODEX: "first", p.CLAUDE: "claude"}
@@ -24,13 +24,10 @@ class Claude:
                            seven_day_opus=None, model_scoped=[], extra_usage=dict(is_enabled=False))
         self.report = dict(subscription_type="max", rate_limits_available=True, rate_limits=self.limits)
 
-    def accountInfo(self):
-        return self.account
-
-    def supportedModels(self):
-        return [self.row]
-
-    def usage(self):
+    def ask(self, subtype, params):
+        if subtype == "initialize":
+            return dict(account=self.account, models=[self.row])
+        assert (subtype, params) == ("get_usage", dict(skip_behaviors=True))
         return self.report
 
 
@@ -54,11 +51,13 @@ class FakeHost:
         self.limits["primary"]["usedPercent"] = 100
 
     def snapshot(self):
-        return dict(snapshot=deepcopy(self.job), state="unstarted", dispatches=[])
+        return dict(snapshot=deepcopy(self.job), state="ready", dispatched=False)
 
-    def reader(self, provider, alias):
-        assert alias == ALIASES[provider]
-        return "fixture", {p.CODEX: self.read, p.CLAUDE: self.claude}[provider]
+    def usage(self, route):
+        assert route["account_alias"] == ALIASES[route["provider"]]
+        judge, ask = {p.CODEX: (u.codex_usage, self.read), p.CLAUDE: (u.claude_usage, self.claude.ask)}[route["provider"]]
+        return u.reading(route["provider"], route["account_alias"],
+                         lambda started: judge(ask, "fixture", route["model"], started), lambda: NOW)
 
     def read(self, method, params):
         if method == "account/read":
@@ -343,12 +342,42 @@ def test_claude_blocks(pilot, tmp_path, path, value):
 def test_claude_unknown_full_window_is_doubt_not_exhaustion(pilot):
     limits = pilot.claude.limits
     limits["new_window"] = dict(utilization=99)
-    assert p.claude_usage(pilot.claude, "fixture", "claude-model", lambda: NOW).status == "included"
+    assert pilot.usage(CLAUDE)["status"] == "included"
     limits["five_hour"]["utilization"] = 100
-    assert p.claude_usage(pilot.claude, "fixture", "claude-model", lambda: NOW).status == "limited"
+    assert pilot.usage(CLAUDE)["status"] == "limited"
     limits["new_window"] = dict(utilization=100)
-    with pytest.raises(ValueError):
-        p.claude_usage(pilot.claude, "fixture", "claude-model", lambda: NOW)
+    assert pilot.usage(CLAUDE)["status"] == "stopped"
+
+
+@pytest.mark.parametrize("change", [
+    dict(status="included", reason="window_full"), dict(status="free"), dict(status=["included"]), dict(reason="other"),
+    dict(time=NOW - 60), dict(time=NOW + 1), dict(time=True), dict(time=float("nan")), dict(time="now"),
+    dict(provider=p.CLAUDE), dict(account_alias="other"), dict(email="fixture"), None])
+def test_a_reading_with_anything_unexpected_stops_and_is_not_logged(pilot, tmp_path, change):
+    good = pilot.usage(pilot.job["routes"][0])
+    pilot.usage = lambda route: None if change is None else {**good, **change}
+    blocked(pilot, tmp_path, {}, "unused", None)
+    assert [json.loads(line) for line in (tmp_path / "pilot.log").read_text().splitlines()] == [
+        dict(provider=p.CODEX, account_alias="first", status="stopped", reason="reader_failed", time=NOW)]
+
+
+def test_log_has_only_the_allowed_fields(pilot, tmp_path):
+    use(pilot, tmp_path, pilot.job["routes"][0], CLAUDE)
+    pilot.limit()
+    p.supervise(tmp_path, pilot, lambda: NOW)
+    log = tmp_path / "pilot.log"
+    assert log.stat().st_mode & 0o777 == 0o600 and "fixture" not in log.read_text()
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        dict(provider=p.CODEX, account_alias="first", status="limited", reason="window_full", time=NOW),
+        dict(provider=p.CLAUDE, account_alias="claude", status="included", reason="ok", time=NOW)]
+
+
+@pytest.mark.parametrize("change", [dict(state="pending"), dict(state="dispatched"), dict(dispatched=True),
+                                    dict(dispatched=None)])
+def test_only_a_ready_task_without_a_dispatch_starts(pilot, tmp_path, change):
+    current = pilot.snapshot()
+    pilot.snapshot = lambda: {**current, **change}
+    blocked(pilot, tmp_path, {}, "unused", None)
 
 
 @pytest.mark.parametrize("provider", [p.CODEX, p.CLAUDE])

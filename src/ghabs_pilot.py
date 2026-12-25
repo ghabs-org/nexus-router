@@ -1,18 +1,16 @@
 """One-shot Ghabs admission for a separate pilot Orca server. Dispatch is off by default."""
 import argparse
-from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
 import stat
 
+from .ghabs_pilot_usage import CLAUDE, CODEX, NAME, REASONS, VALID_SECONDS
 from .orca_worker import AGENTS, instant, private_json, ready_dispatch, require, unique
 
-CODEX, CLAUDE = "openai-codex", "anthropic"
 # Every other provider is refused. docs/ghabs-pilot.md says why.
 PILOT_PROVIDERS = (CODEX, CLAUDE)
 SERVER = "ghabs-pilot"
@@ -35,105 +33,9 @@ CONFIRMATION_DAYS = 7
 BLOCKERS = (
     "dispatch_switch_off_by_default",
     "separate_orca_server_never_run",
-    "no_authenticated_task_or_usage_source",
+    "readers_never_run_against_real_programs",
     "no_atomic_account_and_task_check_at_start",
 )
-
-
-@dataclass(frozen=True)
-class Observation:
-    status: str
-    measured: float
-    valid_until: float
-
-
-def codex_usage(read, email, model, clock):
-    """Use an already authenticated, account-bound RPC reader. Never persist its replies."""
-    require(isinstance(email, str) and email.strip())
-    started = clock()
-    account = read("account/read", {"refreshToken": False})["account"]
-    require(account["type"] == "chatgpt" and account["email"] == email)
-    reply = read("account/rateLimits/read", {"excludeResetCreditDetails": True})
-    require(isinstance(reply["accountId"], str) and reply["accountId"].strip())
-    limits = reply["rateLimits"]
-    require(limits["planType"] in ("plus", "pro") and account["planType"] == limits["planType"])
-    require(limits["limitId"] == "codex" and not limits.get("normalModelSlug"))
-    buckets = reply.get("rateLimitsByLimitId")
-    require(buckets is None or buckets == {"codex": limits})
-    allowed = reply["ordinaryUsageAllowed"]
-    require(type(allowed) is bool and limits.get("spendControlReached") is False)
-    # Null credits means unavailable, not zero.
-    credits = limits["credits"]
-    require(isinstance(credits, dict) and credits["hasCredits"] is False and credits["unlimited"] is False)
-    require(credits.get("balance") is None or float(credits["balance"]) == 0)
-    # A spending limit for this person or workspace means that paid use is set up.
-    require(limits["individualLimit"] is None)
-    windows = [limits["primary"], limits["secondary"]]
-    for window in windows:
-        require(type(window["usedPercent"]) is int and 0 <= window["usedPercent"] <= 100)
-        require(type(window["resetsAt"]) is int and window["resetsAt"] > started)
-    until = min(started + 60, *(w["resetsAt"] for w in windows))
-    # The app server always sends this key: null reports no limit type, absent is no evidence.
-    reached = limits["rateLimitReachedType"]
-    if allowed and reached is None and all(w["usedPercent"] < 100 for w in windows):
-        status = "included"
-    elif not allowed and reached == "rate_limit_reached" and any(w["usedPercent"] == 100 for w in windows):
-        status = "limited"
-    else:
-        raise ValueError("ambiguous usage")
-    catalog = read("model/list", {"includeHidden": False})
-    require(catalog["nextCursor"] is None)
-    matches = [m for m in catalog["data"] if m["id"] == model]
-    require(len(matches) == 1 and matches[0]["hidden"] is False and matches[0]["model"] == model)
-    require(read("account/read", {"refreshToken": False})["account"] == account)
-    require(started <= clock() < until)
-    return Observation(status, started, until)
-
-
-def number(value, low, high):
-    require(type(value) in (int, float) and math.isfinite(value) and low <= value <= high)
-    return value
-
-
-CLAUDE_SCOPED = ("seven_day_oauth_apps", "seven_day_opus", "seven_day_sonnet")
-
-
-def claude_usage(client, email, model, clock):
-    """Read the Agent SDK's account, model and get_usage replies (SDK 0.3.358, CLI 2.1.358)."""
-    require(isinstance(email, str) and email.strip())
-
-    def check_identity():
-        account = client.accountInfo()
-        require(account["email"] == email and account["apiProvider"] == "firstParty")
-        require(account.get("apiKeySource") in (None, "none"))
-
-    started = clock()
-    check_identity()
-    # Rows may be aliases; resolvedModel is the model they really run.
-    require(any(model == row.get("resolvedModel", row["value"]) for row in client.supportedModels()))
-    reply = client.usage()
-    check_identity()
-    # subscription_type is null for API keys and other backends.
-    require(reply["subscription_type"] in ("pro", "max") and reply["rate_limits_available"] is True)
-    limits = reply["rate_limits"]
-    require(limits["extra_usage"]["is_enabled"] is False)
-    # The reply has no time stamp. The SDK types say model_scoped is absent in an answer from
-    # cached data and is empty only when the usage endpoint itself answered. Nothing else is proof.
-    require(limits["model_scoped"] == [])
-    windows = [limits["five_hour"], limits["seven_day"]]
-    resets = [instant(window["resets_at"]).timestamp() for window in windows]
-    # Which model a scoped window covers is not reported, so a full one counts for every model.
-    scoped = [limits.get(key) for key in CLAUDE_SCOPED]
-    used = [number(window["utilization"], 0, 100) for window in windows + [w for w in scoped if w is not None]]
-    for key in limits.keys() - {"five_hour", "seven_day", "model_scoped", "extra_usage", *CLAUDE_SCOPED}:
-        # A window this code does not know may be a paid one, so a full one is never "limited".
-        require(limits[key] is None or number(limits[key]["utilization"], 0, 100) < 100)
-    until = min(started + 60, *resets)
-    require(started <= clock() < until)
-    return Observation("limited" if max(used) == 100 else "included", started, until)
-
-
-USAGE = {CODEX: codex_usage, CLAUDE: claude_usage}
 
 
 def digest(value):
@@ -152,7 +54,7 @@ def approve_scope(job, current, now):
     require(re.fullmatch("[0-9a-f]{64}", job["spec_sha256"]))
     require(job["permissions_sha256"] == digest(PERMISSIONS))
     require(0 < instant(job["expires"]).timestamp() - now <= 300)
-    require(current["state"] == "unstarted" and current["dispatches"] == [])
+    require(current["state"] == "ready" and current["dispatched"] is False)
     require(digest(current["snapshot"]) == digest(job))
     require(set(job["server"]) == {"name", "id"} and job["server"]["name"] == SERVER)
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{7,63}", job["server"]["id"]))
@@ -162,7 +64,7 @@ def approve_scope(job, current, now):
     for route in routes:
         require(set(route) == {"provider", "account_alias", "model"})
         for field in ("account_alias", "model"):
-            require(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}", route[field]))
+            require(NAME.fullmatch(route[field]))
 
 
 def private_root(root):
@@ -211,6 +113,24 @@ def reserve(root, job):
         os.close(fd)
 
 
+def checked(value, route, now):
+    """Accept only the allowed fields from a usage reader; anything else counts as a failed read."""
+    names = {"provider": route["provider"], "account_alias": route["account_alias"]}
+    if (isinstance(value, dict) and set(value) == {*names, "status", "reason", "time"}
+            and names.items() <= value.items() and type(value["time"]) in (int, float)
+            and now - VALID_SECONDS < value["time"] <= now and isinstance(value["status"], str)
+            and value["reason"] in REASONS.get(value["status"], ())):
+        return value
+    return {**names, "status": "stopped", "reason": "reader_failed", "time": now}
+
+
+def record(root, reading):
+    """Append one checked reading. It holds no email, account id, balance or task text."""
+    fd = os.open(root / "pilot.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(json.dumps(reading) + "\n")
+
+
 def supervise(root, host, clock):
     """Internal port for a trusted host. No CLI option loads a host implementation."""
     job = approval(root)
@@ -221,22 +141,23 @@ def supervise(root, host, clock):
     # Only proven exhaustion moves on to the next provider. Any doubt stops the pilot.
     for route in job["routes"]:
         confirmed_until(root, job, route, clock())
-        # Host must resolve aliases against a pinned session, never against job-supplied flags.
-        account, source = host.reader(route["provider"], route["account_alias"])
-        usage = USAGE[route["provider"]](source, account, route["model"], clock)
-        if usage.status != "limited":
+        # The reader finds the account behind the alias in a file that only the owner can write.
+        usage = checked(host.usage(route), route, clock())
+        record(root, usage)
+        if usage["status"] != "limited":
             break
-    require(usage.status == "included" and usage.measured <= clock() < usage.valid_until <= usage.measured + 60)
+    require(usage["status"] == "included")
+    until = usage["time"] + VALID_SECONDS
     # A host-issued single-use authorization must bind the billing policy, account,
     # approval, exact task text and model to an atomic compare-and-start.
     grant = host.authorize_included_only(digest(job), route, usage)
     require(isinstance(grant, bytes) and grant)
     require(digest(approval(root)) == digest(job))
     approve_scope(job, host.snapshot(), clock())
-    require(usage.measured <= clock() < usage.valid_until)
+    require(clock() < until)
     reserve(root, job)
     require(digest(approval(root)) == digest(job))
-    require(clock() < min(usage.valid_until, instant(job["expires"]).timestamp(),
+    require(clock() < min(until, instant(job["expires"]).timestamp(),
                           confirmed_until(root, job, route, clock())))
     receipt = host.compare_and_start(grant, digest(job), route)
     ready_dispatch(receipt, job, route["provider"], route["model"])
@@ -261,7 +182,7 @@ def preflight(root, schema):
     try:
         job = approval(root)
         # Syntax only. No local file can prove actual host state.
-        approve_scope(job, {"snapshot": job, "dispatches": [], "state": "unstarted"},
+        approve_scope(job, {"snapshot": job, "dispatched": False, "state": "ready"},
                       datetime.now(timezone.utc).timestamp())
         result["approval"] = ("consumed" if (root / (job["task"] + ".reserved")).exists()
                               else "syntax_only")

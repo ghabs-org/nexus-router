@@ -23,7 +23,7 @@ umask 077
 P=/var/lib/ghabs-pilot
 O=/opt/ghabs-pilot
 S="$HOME/.local/state/ghabs-pilot"
-getent passwd ghabs-pilot; ls -d "$P" "$O" "$S"; sudo nft list table inet ghabs_pilot
+getent passwd ghabs-pilot; ls -d "$P" "$O" "$S" /etc/ghabs-pilot; sudo nft list table inet ghabs_pilot
 ```
 
 None of these may exist yet. If one does, stop.
@@ -66,6 +66,7 @@ change them:
 sudo install -d -m 0755 "$O"
 sudo cp -r "$HOME/.local/opt/orca-server-1.4.319-linux-arm64" "$O/orca"
 sudo cp -r /home/linuxbrew/.linuxbrew/Caskroom/codex/0.180.0 "$O/codex"
+sudo cp src/ghabs_pilot_usage.py "$O/"       # from the reviewed checkout
 sudo chown -R root:root "$O"
 sudo chmod -R u=rwX,go=rX "$O"
 NODE=$(ls "$O"/orca/runtimes/*/bin/node); echo "$NODE"      # must print exactly one path
@@ -161,6 +162,30 @@ Never use `codex login --with-api-key`, and do not add managed accounts with
 
 On the account page, check that automatic credit top-up is off and that no credits
 and no individual spending limit are set.
+
+Tell the usage reader which account to expect. The file belongs to root, so a worker
+cannot change it:
+
+```sh
+sudo install -d -m 0750 -o root -g ghabs-pilot /etc/ghabs-pilot
+read -rp "Email of the ChatGPT account: " EMAIL
+printf '{"openai-codex": {"account_alias": "first", "email": "%s"}}\n' "$EMAIL" |
+  sudo tee /etc/ghabs-pilot/accounts.json > /dev/null; unset EMAIL
+sudo chown root:ghabs-pilot /etc/ghabs-pilot/accounts.json
+sudo chmod 0640 /etc/ghabs-pilot/accounts.json
+```
+
+Then read the allowance once. This is the first real usage read. It asks OpenAI for
+the account, the limits and the model list, and starts no agent work:
+
+```sh
+(cd / && sudo -n -u ghabs-pilot -- /usr/bin/env -i "HOME=$P" PATH=/usr/bin:/bin LANG=C.UTF-8 \
+  /usr/bin/python3 -I "$O/ghabs_pilot_usage.py" openai-codex first MODEL)      # the exact model id
+```
+
+It must print one line with `"status": "included"`. With `stopped`, the reason code
+says what is missing. Do not work around it. If `sudo -n` asks for a password, the
+supervisor cannot use the reader either.
 
 ```sh
 T=$(mktemp -d /var/tmp/ghabs-pilot.XXXXXX)
@@ -280,9 +305,9 @@ Continue only when none is left: the firewall must outlive the last process.
 ```sh
 sudo userdel --remove ghabs-pilot        # also deletes /var/lib/ghabs-pilot
 sudo nft delete table inet ghabs_pilot
-sudo rm -rf -- /opt/ghabs-pilot
+sudo rm -rf -- /opt/ghabs-pilot /etc/ghabs-pilot
 sudo find / -xdev -uid "$ID" 2>/dev/null           # must print nothing
-getent passwd ghabs-pilot; getent group ghabs-pilot; ls -d "$P" "$O"
+getent passwd ghabs-pilot; getent group ghabs-pilot; ls -d "$P" "$O" /etc/ghabs-pilot
 ```
 
 The last line must find nothing. Run step 8 again, then
@@ -300,5 +325,6 @@ used. It lies outside everything that is deleted here.
   step 6. Its code says that it then keeps terminals inside the service.
 * Whether Codex's own sandbox works inside that service. If its commands fail with
   a sandbox error, stop. Do not switch the sandbox off.
+* The usage reader against the real Codex program or a real account.
 * Whether 4000 MB is enough, and how the browser client shows the settings.
 * Whether `worker-start --on` works between two servers on one computer.
