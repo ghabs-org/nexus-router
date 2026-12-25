@@ -14,6 +14,26 @@ NOW = datetime.now(timezone.utc)
 PRIMARY, BACKUP = "openai-codex", "github-copilot"
 
 
+def approve(job, root=None, path=None, **changes):
+    target = (root or worker.STATE_ROOT) / "orca" / "approvals" / (job["task"] + ".json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = dict(job=job, database=str(path or worker.ROUTER_DB_PATH), source="direct_provider_structured",
+                approvals_verified=True, settled_zero_effects_verified=True,
+                providers={p: dict(model="mock", model_verified=True, subscription_verified=True,
+                                   no_overage=True, account=p, observation_account=p)
+                           for p in (PRIMARY, BACKUP)})
+    data.update(changes)
+    target.write_text(json.dumps(data))
+    target.chmod(0o600)
+    return target
+
+
+def receipt(**changes):
+    result = dict(state="ready", taskId="task_example", dispatchId="ctx_example")
+    result.update(changes)
+    return json.dumps(dict(ok=True, result=result)).encode()
+
+
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     path = tmp_path / "fake.db"
@@ -34,11 +54,12 @@ def setup(tmp_path, monkeypatch):
         db.execute("INSERT INTO provider_health_state(provider,auth,quota,quota_updated_at,"
                    "last_check_at,quota_remaining_ratio) VALUES (?,'ok','healthy',?,?,1)",
                    (provider, NOW.isoformat(), NOW.isoformat()))
+    approve(job)
     calls = []
 
     def fake(args, **kwargs):
         calls.append(args)
-        return subprocess.CompletedProcess(args, 0)
+        return subprocess.CompletedProcess(args, 0, receipt(dispatchId="ctx_retry" if "--retry-of" in args else "ctx_example"))
 
     monkeypatch.setattr(worker.subprocess, "run", fake)
     yield db, job, calls
@@ -86,6 +107,7 @@ def test_handoff(setup, change):
     else:
         backup[{"bot": "bot", "subscription": "subscription_only", "capability": "capabilities"}[change]] = (
             {"bot": "Other", "subscription": False, "capability": []}[change])
+    approve(job)
     assert worker.launch(job, worker.plan(job, NOW)) == worker.STOP
     assert not calls
 
@@ -123,9 +145,13 @@ def test_interruption(setup):
     with pytest.raises(ValueError):
         worker.plan(job, NOW)
     job["retry"]["state"] = "failed_before_execution"
+    approve(job)
     for _ in range(2):
         worker.launch(job, worker.plan(job, NOW))
     assert len(calls) == 2
+    with sqlite3.connect(worker.STATE_ROOT / "orca" / "starts.sqlite") as ledger:
+        assert ledger.execute("SELECT ready, dispatch FROM starts ORDER BY retry").fetchall() == [
+            (1, "ctx_example"), (1, "ctx_retry")]
     assert calls[-1][-2:] == ["--retry-of", "ctx_example"]
     assert "--worktree" not in calls[-1]
 
@@ -164,6 +190,8 @@ def test_cli_demo(tmp_path):
                        (provider, "healthy" if ratio else "exhausted", ratio, NOW.isoformat(), NOW.isoformat()))
     stub = tmp_path / "orca"
     stub.write_text('#!/bin/sh\necho "$@" >> "$TRACE"\necho private-output >&2\n')
+    with stub.open("a") as stream:
+        stream.write("echo '" + receipt(taskId="task_demo").decode() + "'\n")
     stub.chmod(0o700)
     job = tmp_path / "job.json"
     job.write_text(json.dumps({
@@ -174,6 +202,7 @@ def test_cli_demo(tmp_path):
                         subscription_only=True, capabilities=["tools"]) for p in (PRIMARY, BACKUP)]
     }))
     job.chmod(0o600)
+    approve(json.loads(job.read_text()), tmp_path / "state", path)
     trace = tmp_path / "trace"
     env = dict(PATH=str(tmp_path), TRACE=str(trace), HOME=str(tmp_path),
                NEXUS_ROUTER_DB_PATH=str(path), NEXUS_ROUTER_STATE_ROOT=str(tmp_path / "state"))
@@ -191,6 +220,9 @@ def test_cli_demo(tmp_path):
     assert not trace.exists()
     assert run("start")["provider"] == BACKUP
     assert run("start") == worker.STOP
+    reply = run("mcp", json.dumps({"id": 2, "method": "tools/call",
+                                   "params": {"name": "orca_availability"}}))
+    assert json.loads(reply["result"]["content"][0]["text"])["recommendation"] is None
     assert trace.read_text().count("--agent copilot") == 1
 
 
@@ -222,5 +254,95 @@ def test_changed_approval(setup):
     job["retry"] = dict(dispatch="ctx_example", provider=PRIMARY, reason="quota",
                         state="failed_before_execution")
     job["worktree"] = "path:/changed"
+    approve(job)
     assert worker.launch(job, worker.plan(job, NOW)) == worker.STOP
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("output", [
+    b"", b"bad", b"{}", b'{"ok":true,"result":null}', receipt(dispatchId=None),
+    receipt(dispatchId="other"), receipt(taskId="task_other"), receipt(state="failed"),
+    receipt(state="outcome_unknown"), receipt(failedStage="start"), receipt(lastError="error"),
+    receipt(launch={"effective": {"model": "other"}}),
+    receipt().replace(b'"ready"', b'"failed","state":"ready"'),
+    receipt().replace(b'"ok": true', b'"ok": false'),
+    receipt().replace(b'"ok": true', b'"ok": true,"dispatchId":"ctx_other"'),
+])
+def test_bad_receipt_consumed(setup, monkeypatch, output):
+    db, job, calls = setup
+
+    def fake(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, output)
+
+    monkeypatch.setattr(subprocess, "run", fake)
+    assert worker.launch(job, worker.plan(job, NOW)) == worker.STOP
+    assert worker.plan(job, NOW)["recommendation"] is None
+    exhaust(db)
+    job["retry"] = dict(dispatch="ctx_example", provider=PRIMARY, reason="quota",
+                        state="failed_before_execution")
+    approve(job)
+    assert worker.plan(job, NOW)["recommendation"] is None
+    assert len(calls) == 1
+
+
+def test_exact_dispatch_and_verification(setup):
+    db, job, calls = setup
+    assert worker.launch(job, worker.plan(job, NOW))["status"] == "ready"
+    exhaust(db)
+    job["retry"] = dict(dispatch="ctx_unrelated", provider=PRIMARY, reason="quota",
+                        state="failed_before_execution")
+    approve(job)
+    assert worker.launch(job, worker.plan(job, NOW)) == worker.STOP
+    job["retry"]["dispatch"] = "ctx_example"
+    approve(job, settled_zero_effects_verified=False)
+    assert worker.plan(job, NOW)["recommendation"] is None
+    approve(job)
+    assert worker.launch(job, worker.plan(job, NOW))["status"] == "ready"
+    assert len(calls) == 2
+
+
+def test_legacy(setup):
+    db, job, _ = setup
+    with sqlite3.connect(worker.STATE_ROOT / "orca" / "starts.sqlite") as conn:
+        conn.execute("CREATE TABLE starts(task,retry,provider,binding,ready)")
+        conn.execute("INSERT INTO starts VALUES(?,0,?,?,1)", (job["task"], PRIMARY, "legacy"))
+    exhaust(db)
+    job["retry"] = dict(dispatch="ctx_example", provider=PRIMARY, reason="quota",
+                        state="failed_before_execution")
+    approve(job)
+    assert worker.plan(job, NOW)["recommendation"] is None
+
+
+@pytest.mark.parametrize("field,value", [("no_overage", False), ("model_verified", False),
+                                         ("subscription_verified", False), ("observation_account", "other")])
+def test_external_proof(setup, field, value):
+    _, job, _ = setup
+    path = approve(job)
+    data = json.loads(path.read_text())
+    data["providers"][BACKUP][field] = value
+    path.write_text(json.dumps(data))
+    assert worker.plan(job, NOW)["recommendation"] is None
+
+
+def test_source_and_caller(setup):
+    _, job, _ = setup
+    for source in ("synthetic", "inferred"):
+        approve(job, source=source)
+        assert worker.plan(job, NOW)["recommendation"] is None
+    approve(job)
+    job["from"] = "orca_session_id:other"
+    assert worker.plan(job, NOW)["recommendation"] is None
+
+
+def test_account_change_invalidates_retry(setup):
+    db, job, _ = setup
+    assert worker.launch(job, worker.plan(job, NOW))["status"] == "ready"
+    exhaust(db)
+    job["retry"] = dict(dispatch="ctx_example", provider=PRIMARY, reason="quota",
+                        state="failed_before_execution")
+    path = approve(job)
+    data = json.loads(path.read_text())
+    data["providers"][BACKUP].update(account="replacement", observation_account="replacement")
+    path.write_text(json.dumps(data))
+    assert worker.plan(job, NOW)["recommendation"] is None

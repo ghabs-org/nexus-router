@@ -81,6 +81,94 @@ def availability(conn, provider, now, policy, fallback):
     return "ready" if health.health_score >= policy["cli_proxy"]["min_health_score"] else "blocked"
 
 
+def unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+def private_json(path):
+    with path.open() as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077 and info.st_size <= 65536)
+        return json.load(stream, object_pairs_hook=unique)
+
+
+def binding(job, approval):
+    immutable = {k: v for k, v in job.items() if k not in ("retry", "expires")}
+    immutable.update(providers=approval["providers"], database=approval["database"])
+    return hashlib.sha256(json.dumps(immutable, sort_keys=True).encode()).hexdigest()
+
+
+def admissible(job, ledger, digest):
+    retry = job.get("retry")
+    columns = {row[1] for row in ledger.execute("PRAGMA table_info(starts)")}
+    if "dispatch" not in columns:
+        return False
+    prior = ledger.execute("SELECT retry,provider,binding,ready,dispatch FROM starts WHERE task=?",
+                           (job["task"],)).fetchall()
+    if not retry:
+        return not prior
+    return prior == [(0, retry["provider"], digest, 1, retry["dispatch"])]
+
+
+def eligible(job):
+    """Return the verified approval digest or a false value."""
+    if job["approved"] is not True or any(os.environ.get(key) for key in (
+            "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "ORCA_PAIRING_CODE")):
+        return False
+    require(re.fullmatch(r"orca_session_id:[a-zA-Z0-9-]+", job["from"]))
+    require(re.fullmatch(r"(identity|id|path):[^\x00-\x1f]+", job["worktree"]))
+    if "item" in job:
+        require(type(job["item"]) is int and job["item"] > 0)
+    approval = private_json(STATE_ROOT / "orca" / "approvals" / (job["task"] + ".json"))
+    if (json.dumps(approval["job"], sort_keys=True) != json.dumps(job, sort_keys=True)
+            or approval["database"] != str(ROUTER_DB_PATH.resolve())
+            or approval["source"] != "direct_provider_structured"
+            or approval["approvals_verified"] is not True):
+        return False
+    if "retry" in job and approval.get("settled_zero_effects_verified") is not True:
+        return False
+    for route in job["routes"]:
+        proof = approval["providers"][route["provider"]]
+        if (proof["model"] != route["model"] or proof["model_verified"] is not True
+                or proof["no_overage"] is not True or proof["subscription_verified"] is not True
+                or not isinstance(proof["account"], str) or not proof["account"].strip()
+                or proof["account"] != proof["observation_account"]):
+            return False
+    digest = binding(job, approval)
+    database = STATE_ROOT / "orca" / "starts.sqlite"
+    if not database.exists():
+        return digest if "retry" not in job else None
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as ledger:
+        return digest if admissible(job, ledger, digest) else None
+
+
+def ready_dispatch(output, job, provider, model):
+    # Orca 1.4.319 --full --json prints the RPC envelope, not the concise fields.
+    require(isinstance(output, bytes) and 0 < len(output) <= 1048576)
+    envelope = json.loads(output, object_pairs_hook=unique)
+    require(isinstance(envelope, dict) and envelope.get("ok") is True
+            and not {"error", "dispatchId", "taskId", "state"} & envelope.keys())
+    result = envelope["result"]
+    require(result["state"] == "ready" and result["taskId"] == job["task"])
+    require(not any(result.get(key) for key in ("error", "failedStage", "lastError", "blockedReason")))
+    for field in ("effects", "residualResources", "nextCommands"):
+        require(result.get(field) is None or isinstance(result[field], list))
+    require(not result.get("residualResources"))
+    require(result.get("ok", True) is True)
+    dispatch = result["dispatchId"]
+    require(re.fullmatch(r"ctx_[a-zA-Z0-9_-]+", dispatch))
+    previous = job.get("retry", {}).get("dispatch")
+    require(dispatch != previous and result.get("retryOf", previous) == previous)
+    for details in ("requested", "effective"):
+        launch = result.get("launch", {}).get(details, {})
+        require(launch.get("agent", AGENTS[provider]) == AGENTS[provider]
+                and launch.get("model", model) == model)
+    return dispatch
+
+
 def plan(job, now):
     require(set(job) <= {"role", "bot", "task", "expires", "requires", "routes", "retry",
                          "approved", "from", "worktree", "item", "builder_bot", "builder_provider"})
@@ -126,55 +214,55 @@ def plan(job, now):
             if state == "ready" and selected is None and (index or retry is None):
                 selected = route
     primary = next(iter(states.values()))
-    if primary not in LIMITS | {"ready"}:
+    if primary not in LIMITS | {"ready"} or not eligible(job):
         selected = None
     return {"availability": states, "recommendation": selected["provider"] if selected else None}
 
 
 def launch(job, result):
     provider = result["recommendation"]
-    if not provider or job["approved"] is not True:
+    digest = eligible(job) if provider else None
+    if not digest:
         return STOP
     route = next(r for r in job["routes"] if r["provider"] == provider)
     args = ["orca", "orchestration", "worker-start", "--environment", "local",
             "--from", job["from"], "--task", job["task"], "--agent", AGENTS[provider],
             "--model", route["model"], "--json", "--full"]
-    require(re.fullmatch(r"orca_session_id:[a-zA-Z0-9-]+", job["from"]))
     if "item" in job:
-        require(type(job["item"]) is int and job["item"] > 0)
         args.extend(["--item", str(job["item"])])
     retry = job.get("retry")
     if retry is not None:
         args.extend(["--retry-of", retry["dispatch"]])
     else:
-        require(re.fullmatch(r"(identity|id|path):[^\x00-\x1f]+", job["worktree"]))
         args.extend(["--worktree", job["worktree"]])
-    if any(os.environ.get(key) for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-                                           "ORCA_PAIRING_CODE")):
-        return STOP
     # Commit before spawning. Even a crash or ambiguous receipt consumes the attempt.
     directory = STATE_ROOT / "orca"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    immutable = {k: v for k, v in job.items() if k not in ("retry", "expires")}
-    binding = hashlib.sha256(json.dumps(immutable, sort_keys=True).encode()).hexdigest()
     database = directory / "starts.sqlite"
     with closing(sqlite3.connect(database)) as ledger, ledger:
         ledger.execute("CREATE TABLE IF NOT EXISTS starts(task TEXT, retry INTEGER, provider TEXT,"
-                       " binding TEXT, ready INTEGER DEFAULT 0, PRIMARY KEY(task,retry))")
+                       " binding TEXT, ready INTEGER DEFAULT 0, dispatch TEXT UNIQUE, PRIMARY KEY(task,retry))")
         ledger.execute("BEGIN IMMEDIATE")
-        prior = ledger.execute("SELECT retry,provider,binding,ready FROM starts WHERE task=?", (job["task"],)).fetchall()
-        if (retry and prior != [(0, retry["provider"], binding, 1)]) or (not retry and prior):
+        if not admissible(job, ledger, digest):
             return STOP
         key = (job["task"], int(bool(retry)))
         ledger.execute("INSERT INTO starts(task,retry,provider,binding) VALUES(?,?,?,?)",
-                       (*key, provider, binding))
+                       (*key, provider, digest))
     require(instant(job["expires"]) > datetime.now(timezone.utc))
-    receipt = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    receipt = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, timeout=90, check=False)
     if receipt.returncode != 0:
         return STOP
-    with closing(sqlite3.connect(database)) as ledger, ledger:
-        ledger.execute("UPDATE starts SET ready=1 WHERE task=? AND retry=?", key)
+    try:
+        dispatch = ready_dispatch(receipt.stdout, job, provider, route["model"])
+        with closing(sqlite3.connect(database)) as ledger, ledger:
+            updated = ledger.execute(
+                "UPDATE starts SET ready=1,dispatch=? WHERE task=? AND retry=? AND provider=? "
+                "AND binding=? AND ready=0 AND dispatch IS NULL",
+                (dispatch, *key, provider, digest))
+            require(updated.rowcount == 1)
+    except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        return STOP
     return {"status": "ready", "provider": provider}
 
 
@@ -216,11 +304,7 @@ def main():
     args = parser.parse_args()
 
     def read():
-        with args.job.open() as stream:
-            info = os.fstat(stream.fileno())
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                    and not info.st_mode & 0o077 and info.st_size <= 65536)
-            job = json.load(stream)
+        job = private_json(args.job)
         result = plan(job, datetime.now(timezone.utc))
         return launch(job, result) if args.action == "start" else result
 
