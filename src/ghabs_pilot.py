@@ -13,11 +13,12 @@ from .orca_worker import AGENTS, instant, private_json, ready_dispatch, require,
 from .pricing import pricing_table
 
 PRIMARY = "openai-codex"
-ALTERNATIVE = "github-copilot"
+# Copilot is excluded by owner decision (2026-12-25); any other provider is refused.
+PILOT_PROVIDERS = (PRIMARY,)
 BLOCKERS = (
-    "orca_account_permissions_and_task_revision_not_pinnable",
+    "shared_orca_server_cannot_pin_account_permissions_and_task_revision",
+    "separate_orca_server_never_run_and_has_no_adapter",
     "codex_overage_policy_unverified",
-    "copilot_account_quota_and_billing_unverified",
 )
 
 
@@ -41,12 +42,17 @@ def codex_usage(read, account_id, model, clock):
     require(buckets is None or buckets == {"codex": limits})
     allowed = reply["ordinaryUsageAllowed"]
     require(type(allowed) is bool and limits.get("spendControlReached") is False)
+    # Null credits means unavailable, not zero.
+    credits = limits["credits"]
+    require(isinstance(credits, dict) and credits["hasCredits"] is False and credits["unlimited"] is False)
+    require(credits.get("balance") is None or float(credits["balance"]) == 0)
     windows = [limits["primary"], limits["secondary"]]
     for window in windows:
         require(type(window["usedPercent"]) is int and 0 <= window["usedPercent"] <= 100)
         require(type(window["resetsAt"]) is int and window["resetsAt"] > started)
     until = min(started + 60, *(w["resetsAt"] for w in windows))
-    reached = limits.get("rateLimitReachedType")
+    # The app server always sends this key: null reports no limit type, absent is no evidence.
+    reached = limits["rateLimitReachedType"]
     if allowed and reached is None and all(w["usedPercent"] < 100 for w in windows):
         status = "included"
     elif not allowed and reached == "rate_limit_reached" and any(w["usedPercent"] == 100 for w in windows):
@@ -59,29 +65,6 @@ def codex_usage(read, account_id, model, clock):
     require(len(matches) == 1 and matches[0]["hidden"] is False and matches[0]["model"] == model)
     require(started <= clock() < until)
     return Observation(status, started, until)
-
-
-def copilot_usage(client, login, model, clock):
-    """Read the SDK connection's premium interaction quota, never a billing grant."""
-    require(isinstance(login, str) and login.strip())
-
-    def check_identity():
-        auth = client.getAuthStatus()
-        require(auth["isAuthenticated"] is True and auth["login"] == login)
-
-    started = clock()
-    check_identity()
-    matches = [entry for entry in client.listModels() if entry["id"] == model]
-    require(len(matches) == 1 and matches[0]["policy"]["state"] == "enabled")
-    quota = client.rpc.account.getQuota()["quotaSnapshots"]["premium_interactions"]
-    check_identity()
-    total, used = quota["entitlementRequests"], quota["usedRequests"]
-    require(type(total) is int and type(used) is int and 0 <= used < total)
-    remaining = quota["remainingPercentage"]
-    require(type(remaining) in (float, int) and 0 < remaining <= 100)
-    until = min(started + 60, instant(quota["resetDate"]).timestamp())
-    require(started <= clock() < until)
-    return Observation("included", started, until)
 
 
 def digest(value):
@@ -103,7 +86,7 @@ def approve_scope(job, current, now):
     require(current["state"] == "unstarted" and current["dispatches"] == [])
     require(digest(current["snapshot"]) == digest(job))
     routes = job["routes"]
-    require([r["provider"] for r in routes] == [PRIMARY, ALTERNATIVE])
+    require([r["provider"] for r in routes] == list(PILOT_PROVIDERS))
     for route in routes:
         require(set(route) == {"provider", "account_alias", "model"})
         require(route["provider"] in pricing_table()["subscription_providers"])
@@ -145,16 +128,10 @@ def supervise(root, host, clock):
     approve_scope(job, current, clock())
     if (root / (job["task"] + ".reserved")).exists():
         raise FileExistsError("attempt already consumed")
-    primary, alternative = job["routes"]
+    route = job["routes"][0]
     # Host must resolve aliases against a pinned session, never against job-supplied flags.
-    account, read = host.codex_reader(primary["account_alias"])
-    usage = codex_usage(read, account, primary["model"], clock)
-    primary_usage = usage
-    route = primary
-    if usage.status == "limited":
-        route = alternative
-        login, client = host.copilot_reader(alternative["account_alias"])
-        usage = copilot_usage(client, login, alternative["model"], clock)
+    account, read = host.codex_reader(route["account_alias"])
+    usage = codex_usage(read, account, route["model"], clock)
     require(usage.status == "included" and usage.measured <= clock() < usage.valid_until <= usage.measured + 60)
     # A host-issued single-use authorization must bind the billing policy, account,
     # approval, exact task revision and model to an atomic compare-and-start.
@@ -165,7 +142,7 @@ def supervise(root, host, clock):
     require(usage.measured <= clock() < usage.valid_until)
     reserve(root, job)
     require(digest(approval(root)) == digest(job))
-    require(clock() < min(primary_usage.valid_until, usage.valid_until, instant(job["expires"]).timestamp()))
+    require(clock() < min(usage.valid_until, instant(job["expires"]).timestamp()))
     receipt = host.compare_and_start(grant, digest(job), route)
     ready_dispatch(receipt, job, route["provider"], route["model"])
     effective = json.loads(receipt, object_pairs_hook=unique)["result"]["launch"]["effective"]
@@ -179,8 +156,9 @@ def preflight(root, schema):
     try:
         fields = json.loads((schema / "v2/GetAccountRateLimitsResponse.json").read_text())
         require({"accountId", "ordinaryUsageAllowed", "rateLimits"} <= fields["properties"].keys())
-        require({"primary", "secondary", "planType", "rateLimitReachedType", "spendControlReached"}
+        require({"primary", "secondary", "planType", "rateLimitReachedType", "spendControlReached", "credits"}
                 <= fields["definitions"]["RateLimitSnapshot"]["properties"].keys())
+        require({"hasCredits", "unlimited"} <= fields["definitions"]["CreditsSnapshot"]["properties"].keys())
         result["codex_schema"] = "usage_fields_present"
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         pass

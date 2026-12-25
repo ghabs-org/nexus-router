@@ -26,6 +26,8 @@ bypass these gates.
   It does not expose a conditional launch matching an immutable task revision,
   the effective permission set, the selected subscription account and a
   zero-overage policy. Task-list and account-list are separate observations.
+  Those limits apply to the one Orca server all bots share. A separate server is
+  another possible route, described below, and nobody has run it.
   Agent models can start discovery, so this check used help only. The existing
   Ghabs Home session remains unchanged. This design handles new workers only.
 * Codex CLI 0.180.0 generated v2 GetAccountRateLimitsResponse with accountId,
@@ -35,28 +37,61 @@ bypass these gates.
   documents account/rateLimits/read and model/list. The reader accepts a
   matching account, a Plus or Pro plan, explicit ordinary usage permission,
   an unambiguous Codex bucket and visible exact model. It limits observation
-  lifetime to 60 seconds or the earliest reset. Only explicit rate_limit_reached
-  plus denial and a full window can select the alternative. Nulls, mixed
+  lifetime to 60 seconds or the earliest reset. credits must be present with
+  hasCredits and unlimited both false and no non-zero balance. The schema makes
+  credits nullable, so null counts as unavailable and stops admission.
+  rateLimitReachedType is optional in the JSON schema, but the generated
+  TypeScript type always carries the key, as a value or null. Null therefore
+  means the server reported no limit type, and it is accepted only together
+  with ordinaryUsageAllowed true. An absent key is missing evidence and stops
+  admission. Only explicit rate_limit_reached
+  plus denial and a full window counts as limited, which stops the pilot. Nulls, mixed
   buckets, hidden models, pagination and uncertain resets stop admission.
+  Any second usage bucket in rateLimitsByLimitId also stops admission, even when
+  the Codex bucket is healthy. This is deliberate: the reader cannot tell which
+  bucket the chosen model would use. An account that reports an extra bucket can
+  never be admitted by this pilot.
   spendControlReached false does not establish a hard overage prohibition.
-* Copilot CLI 1.0.129 help billing and help limits distinguish credit billing
-  and legacy premium requests and describe automatic model switching.
-  [GitHub's SDK usage reference](https://github.com/github/docs/blob/main/content/copilot/how-tos/copilot-sdk/features/usage-and-billing.md)
-  documents account.getQuota and premium_interactions.
-  [SDK compatibility](https://docs.github.com/en/copilot/how-tos/copilot-sdk/troubleshooting/compatibility)
-  describes getAuthStatus and listModels. The reader expects a synchronous
-  bridge using those SDK operations and JSON field names. It checks login
-  before and after the read, enabled exact model policy, a positive finite
-  premium allowance and future reset. This does not cover AI credit billing,
-  automatic model changes, independent session limits or paid overflow.
-  The Router test interpreter has no Copilot SDK. No authenticated bridge was
-  installed or exercised. Copilot is a candidate only.
+* Copilot is excluded from this pilot by owner decision of 2026-12-25. Its
+  reader was removed, so any route naming it is refused, whatever its quota says.
+  This settles the review findings on paid use after an exhausted quota, token
+  billing and the model multiplier. The shared orca_worker launcher is unchanged.
 * Provider read adapters consume results in memory. An integration must supply
   trusted, bounded, uncached connections pinned to the same identities as
   launch. No actual account entitlement, model access or billing policy was
   established. Neither a simulated host nor a private approval file proves it.
 
-## Supervisor contract and missing host support
+## Two routes to a real launch
+
+Neither route is available today, and real dispatch stays disabled.
+
+1. The Orca server all bots share. Here new Orca host support is required: an
+   admission operation that pins the account, permissions and task revision, as
+   described in the next section.
+2. A separate Orca server for the pilot. Orca 1.4.319 help says
+   ORCA_USER_DATA_PATH selects a separate profile for orca serve. Such a server
+   would get its own ORCA_USER_DATA_PATH and its own HOME, so that it does not
+   use the shared Orca profile or the agent sign-ins in the shared home. It would
+   be paired with the shared server and reached with worker-start --on. This
+   might avoid the need for new host support, but that is unproven.
+
+Limits of the second route:
+
+* Nobody has run it. It comes from reading the Orca help only. Whether the
+  separate HOME really isolates agent accounts and settings is untested.
+* No adapter exists. Nothing in this branch starts such a server, pairs with it
+  or calls worker-start --on.
+* --item cannot be combined with --on, so a worker started this way cannot be
+  linked to a bot's item by worker-start.
+* Other bots could still see that server. A saved pairing is listed for everyone
+  using the same Orca pairing store, and they could target it too. It separates
+  accounts, not access, and it is not a Ghabs-only permission boundary.
+* It adds no billing guarantee. The usage checks, the approval, the reservation
+  and the independent review would still be needed.
+
+The owner has not decided whether to try it.
+
+## Supervisor contract and missing host support on the shared server
 
 The internal supervise function accepts a protected absolute 0700 directory,
 a trusted host implementation and a clock returning UTC epoch seconds. A
@@ -64,13 +99,12 @@ trusted operator would opt in for one new task by installing a 0600 regular
 enabled.json matching the job fixture in tests/test_ghabs_pilot.py. The
 approval expires within five minutes. It must come from an independent review
 of the task text, caller, run, task revision, workspace identity, permissions,
-model and account aliases. Only Ghabs and the ordered Codex/Copilot pair are
-accepted. The file is separate from orca_worker's general approval format.
+model and account alias. Only Ghabs and a single Codex route are accepted. The file is separate from orca_worker's general approval format.
 
 The host must derive the snapshot independently from an authenticated Ghabs
 caller and authoritative task and permission records, including the actual
 spec digest. It must establish that the task is new with no prior dispatches.
-The two readers must resolve aliases privately. The host must enforce a
+The reader must resolve its alias privately. The host must enforce a
 subscription-only policy for the selected model and account, disable paid
 extras and automatic switching, and issue a single-use grant bound to the
 entire snapshot and freshness deadline. The grant is opaque to Python.
@@ -90,7 +124,7 @@ protected state root across restarts. Withdraw enabled.json and stop invoking
 the supervisor to disable admission. Preserve reservations and inspect any
 in-flight worker separately. No background process requires shutdown.
 
-The smallest remaining platform dependency is a trusted host admission
+On the shared server, the smallest remaining platform dependency is a trusted host admission
 operation enforcing those launch conditions, backed by authoritative
 account-specific billing and permission controls. A privileged wrapper alone
 cannot create missing provider guarantees. Until these exist and Atlas and

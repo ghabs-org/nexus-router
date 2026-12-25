@@ -14,13 +14,10 @@ class FakeHost:
     def __init__(self, job):
         self.job = job
         self.calls = []
-        self.rpc = self.account = self
-        self.login = "fixture"
-        self.quota = dict(entitlementRequests=100, usedRequests=20, remainingPercentage=80,
-                          resetDate=datetime.fromtimestamp(NOW + 100, timezone.utc).isoformat())
         self.grant = b"fixture"
         self.model = "primary"
         self.limits = dict(planType="plus", spendControlReached=False, limitId="codex", rateLimitReachedType=None,
+                           credits=dict(hasCredits=False, unlimited=False, balance=None),
                            primary=dict(usedPercent=15, resetsAt=NOW + 90),
                            secondary=dict(usedPercent=25, resetsAt=NOW + 120))
         self.reply = dict(accountId="fixture", ordinaryUsageAllowed=True, rateLimits=self.limits)
@@ -43,19 +40,6 @@ class FakeHost:
         assert method == "model/list"
         return dict(nextCursor=None, data=[dict(id=self.model, model=self.model, hidden=False)])
 
-    def copilot_reader(self, alias):
-        assert alias == "second"
-        return "fixture", self
-
-    def getAuthStatus(self):
-        return dict(isAuthenticated=True, login=self.login)
-
-    def listModels(self):
-        return [dict(id="backup", policy=dict(state="enabled"))]
-
-    def getQuota(self):
-        return dict(quotaSnapshots=dict(premium_interactions=self.quota))
-
     def authorize_included_only(self, binding, route, usage):
         assert binding == p.digest(self.job)
         return self.grant
@@ -75,8 +59,7 @@ def pilot(tmp_path):
     job = dict(bot="Ghabs", task="task_fake", run="run_fake", revision=1,
                worktree="identity:fake", permissions_sha256="a"*64, spec_sha256="b"*64,
                expires=datetime.fromtimestamp(NOW + 90, timezone.utc).isoformat(),
-               routes=[dict(provider=p.PRIMARY, model="primary", account_alias="first"),
-                       dict(provider=p.ALTERNATIVE, model="backup", account_alias="second")])
+               routes=[dict(provider=p.PRIMARY, model="primary", account_alias="first")])
     job["from"] = "orca_session_id:fake"
     path = tmp_path / "enabled.json"
     path.write_text(json.dumps(job))
@@ -91,9 +74,7 @@ def test_primary_and_duplicate(pilot, tmp_path):
     assert pilot.calls == [p.PRIMARY]
 
 
-def test_fallback_race(pilot, tmp_path):
-    pilot.limit()
-
+def test_race_starts_once(pilot, tmp_path):
     def attempt(_):
         try:
             return p.supervise(tmp_path, pilot, lambda: NOW)
@@ -101,13 +82,13 @@ def test_fallback_race(pilot, tmp_path):
             return None
 
     with ThreadPoolExecutor(4) as pool:
-        assert list(pool.map(attempt, range(4))).count(p.ALTERNATIVE) == 1
-    assert pilot.calls == [p.ALTERNATIVE]
+        assert list(pool.map(attempt, range(4))).count(p.PRIMARY) == 1
+    assert pilot.calls == [p.PRIMARY]
 
 
-@pytest.mark.parametrize("change", ["account", "model", "unknown", "changed", "bot", "both",
+@pytest.mark.parametrize("change", ["account", "model", "unknown", "changed", "bot", "limited",
                                    "expired", "billing", "mode", "disabled", "conflict", "plan",
-                                   "context", "bool", "permissions", "other_caller", "stale", "backup_account", "spend"])
+                                   "context", "bool", "permissions", "other_caller", "spend"])
 def test_block(pilot, tmp_path, change):
     if change == "account":
         pilot.reply["accountId"] = "other"
@@ -120,15 +101,8 @@ def test_block(pilot, tmp_path, change):
     elif change == "bot":
         pilot.job["bot"] = "Atlas"
         (tmp_path / "enabled.json").write_text(json.dumps(pilot.job))
-    elif change in ("both", "stale"):
+    elif change == "limited":
         pilot.limit()
-        if change == "both":
-            pilot.quota.update(usedRequests=100, remainingPercentage=0)
-        else:
-            pilot.quota["resetDate"] = datetime.fromtimestamp(NOW - 1, timezone.utc).isoformat()
-    elif change == "backup_account":
-        pilot.limit()
-        pilot.login = "other"
     elif change == "spend":
         pilot.limits["spendControlReached"] = None
     elif change == "expired":
@@ -182,13 +156,71 @@ def test_revoke_after_read(pilot, tmp_path):
 
 
 def test_reset_during_authorization(pilot, tmp_path):
-    pilot.limit()
     now = [NOW]
 
     def expire(*args):
-        now[0] += 91
+        now[0] += 61
         return b"fixture"
     pilot.authorize_included_only = expire
     with pytest.raises(ValueError):
         p.supervise(tmp_path, pilot, lambda: now[0])
     assert not pilot.calls
+
+
+COPILOT = dict(provider="github-copilot", model="backup", account_alias="second")
+
+
+@pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize("routes", [lambda codex: [COPILOT], lambda codex: [codex, COPILOT],
+                                    lambda codex: [COPILOT, codex]])
+def test_copilot_is_always_refused(pilot, tmp_path, routes, limited):
+    if limited:
+        pilot.limit()
+    pilot.job["routes"] = routes(pilot.job["routes"][0])
+    (tmp_path / "enabled.json").write_text(json.dumps(pilot.job))
+    with pytest.raises(ValueError):
+        p.supervise(tmp_path, pilot, lambda: NOW)
+    assert not pilot.calls and "github-copilot" not in p.PILOT_PROVIDERS
+    assert p.preflight(tmp_path, tmp_path)["approval"] == "absent_or_invalid"
+
+
+MISSING = object()
+
+
+def blocked(pilot, tmp_path, target, field, value):
+    if value is MISSING:
+        del target[field]
+    else:
+        target[field] = value
+    with pytest.raises((KeyError, TypeError, ValueError)):
+        p.supervise(tmp_path, pilot, lambda: NOW)
+    assert not pilot.calls and not list(tmp_path.glob("*.reserved"))
+
+
+@pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize("field,value", [
+    ("hasCredits", True), ("hasCredits", None), ("hasCredits", MISSING),
+    ("unlimited", True), ("unlimited", None), ("unlimited", MISSING), ("balance", "12.50")])
+def test_codex_credits_block(pilot, tmp_path, limited, field, value):
+    if limited:
+        pilot.limit()
+    blocked(pilot, tmp_path, pilot.limits["credits"], field, value)
+
+
+@pytest.mark.parametrize("value", [None, MISSING])
+def test_codex_credits_unavailable(pilot, tmp_path, value):
+    blocked(pilot, tmp_path, pilot.limits, "credits", value)
+
+
+def test_codex_reached_type_missing(pilot, tmp_path):
+    blocked(pilot, tmp_path, pilot.limits, "rateLimitReachedType", MISSING)
+
+
+def test_codex_second_bucket_blocks(pilot, tmp_path):
+    blocked(pilot, tmp_path, pilot.reply, "rateLimitsByLimitId",
+            {"codex": pilot.limits, "other": pilot.limits})
+
+
+def test_codex_single_bucket_is_accepted(pilot, tmp_path):
+    pilot.reply["rateLimitsByLimitId"] = {"codex": pilot.limits}
+    assert p.supervise(tmp_path, pilot, lambda: NOW) == p.PRIMARY
