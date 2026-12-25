@@ -11,7 +11,7 @@ d=$(mktemp -d /var/tmp/ghabs-check.XXXXXX)
 CODEX_HOME="$d" codex app-server generate-json-schema --out "$d/schema"
 python -m src.ghabs_pilot preflight --state "$d/unused" --schema "$d/schema"
 # Expected exit 2, dispatch disabled, approval absent, usage fields present.
-python -m pytest -q tests/test_ghabs_pilot.py tests/test_orca_worker.py
+python -m pytest -q tests/test_ghabs_pilot.py tests/test_ghabs_pilot_server.py tests/test_orca_worker.py
 ```
 
 Remove the disposable directory afterwards. Never use a disposable directory
@@ -45,8 +45,9 @@ bypass these gates.
   means the server reported no limit type, and it is accepted only together
   with ordinaryUsageAllowed true. An absent key is missing evidence and stops
   admission. Only explicit rate_limit_reached
-  plus denial and a full window counts as limited, which stops the pilot. Nulls, mixed
-  buckets, hidden models, pagination and uncertain resets stop admission.
+  plus denial and a full window counts as limited, which allows the next
+  approved provider to be checked. Nulls, mixed buckets, hidden models,
+  pagination and uncertain resets stop admission.
   Any second usage bucket in rateLimitsByLimitId also stops admission, even when
   the Codex bucket is healthy. This is deliberate: the reader cannot tell which
   bucket the chosen model would use. An account that reports an extra bucket can
@@ -56,10 +57,62 @@ bypass these gates.
   reader was removed, so any route naming it is refused, whatever its quota says.
   This settles the review findings on paid use after an exhausted quota, token
   billing and the model multiplier. The shared orca_worker launcher is unchanged.
+* Claude Agent SDK 0.3.358 declares claudeCodeVersion 2.1.358, the installed
+  CLI. Its types document accountInfo (email, apiProvider, apiKeySource),
+  supportedModels (resolvedModel) and get_usage. The usage reply has
+  subscription_type, null for API keys, and extra_usage.is_enabled, which the
+  [SDK reference](https://code.claude.com/docs/en/agent-sdk/typescript) says is
+  false while usage credits cannot pay for requests. The reader needs that
+  explicit false, a Pro or Max plan, the exact model and all windows. An account
+  without an extra_usage block, or with a window that has no reset time yet, is
+  refused. The SDK marks get_usage as experimental. Router's own price list does
+  not count anthropic as a flat-rate login, so the shared launcher still refuses
+  Claude. The pilot relies on this reader instead of that list.
+* Antigravity CLI 1.6.4 has no documented schema for agy usage --json. The
+  [status line](https://antigravity.google/docs/cli/statusline) payload does
+  document email, plan_tier, model and quota, and the
+  [settings](https://antigravity.google/docs/cli/reference) document
+  useG1Credits, modelProvider and gcp. The reader needs useG1Credits written as
+  false, no API key or cloud project setting, plan_tier Pro (the only value the
+  documentation shows) and every quota bucket above zero. Nothing reports
+  whether the account is personal or a Workspace account, where paid use can
+  follow the quota without a pause. The owner must confirm that. The payload
+  shows when it was written, not when agy last fetched the quota.
+* OpenCode 2.6.7 is left out. It can use many providers and API keys, and its Go
+  subscription has a "Use balance" option that pays beyond the limits; its CLI
+  help shows no command that reports the plan or that option.
 * Provider read adapters consume results in memory. An integration must supply
   trusted, bounded, uncached connections pinned to the same identities as
   launch. No actual account entitlement, model access or billing policy was
   established. Neither a simulated host nor a private approval file proves it.
+
+## Providers
+
+| Provider | Shown by the reader | Owner must confirm |
+|---|---|---|
+| Codex | account, Plus or Pro, allowance left, no credits now | credit_auto_top_up_off |
+| Claude | account, Pro or Max, no API key, allowance left, usage credits off | nothing |
+| Antigravity | account, Pro label, no API key setting, allowance left, credits off in the CLI | personal_google_account, paid_ai_pro_plan, ai_credit_overages_off |
+| Copilot, OpenCode, others | refused | - |
+
+No reader has been run against a real account. Providers are tried in the
+approved order. Only a full window moves on to the next one. Missing, unclear or
+paid evidence stops the pilot and never selects another provider.
+
+Codex can buy credits automatically
+([OpenAI help](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-pluspro)),
+and the usage reply does not show that setting.
+
+Owner confirmations live in confirmations.json (mode 0600) in the state root.
+They are checked before the usage read and again just before the start:
+
+```json
+{"openai-codex": {"account_alias": "first", "confirmed": ["credit_auto_top_up_off"],
+  "date": "2026-12-25T12:00:00+00:00", "expires": "2026-12-28T12:00:00+00:00"}}
+```
+
+The alias must match the approved route. A confirmation lasts at most seven days.
+It records what the owner said. It is not proof.
 
 ## Two routes to a real launch
 
@@ -68,30 +121,33 @@ Neither route is available today, and real dispatch stays disabled.
 1. The Orca server all bots share. Here new Orca host support is required: an
    admission operation that pins the account, permissions and task revision, as
    described in the next section.
-2. A separate Orca server for the pilot. Orca 1.4.319 help says
-   ORCA_USER_DATA_PATH selects a separate profile for orca serve. Such a server
-   would get its own ORCA_USER_DATA_PATH and its own HOME, so that it does not
-   use the shared Orca profile or the agent sign-ins in the shared home. It would
-   be paired with the shared server and reached with worker-start --on. This
-   might avoid the need for new host support, but that is unproven.
+2. A separate Orca server for the pilot, with its own ORCA_USER_DATA_PATH and its
+   own HOME, reached with worker-start --on. The owner approved preparing this
+   route on 2026-12-25. See [the server guide](ghabs-pilot-server.md).
+
+src/ghabs_pilot_server.py is the adapter for the second route. It has only been
+tested against a fake orca command. It starts nothing unless its caller passes
+dispatch=True. No code here does that, and no CLI option exists. The approval
+names the server and its saved id. Before each step the adapter checks that this
+id has the name ghabs-pilot, the single address ws://127.0.0.1:6790 and a runtime
+id that differs from the shared server's. It then runs worker-start --on once,
+with the exact agent and model and with no retry option. A failed, unclear or
+interrupted start uses up the attempt and needs a person.
 
 Limits of the second route:
 
-* Nobody has run it. It comes from reading the Orca help only. Whether the
-  separate HOME really isolates agent accounts and settings is untested.
-* No adapter exists. Nothing in this branch starts such a server, pairs with it
-  or calls worker-start --on.
+* Nobody has run it. Whether the separate HOME really isolates agent accounts and
+  settings is untested, and so is the receipt a remote start returns.
+* It is not atomic. The account, permissions or task could change between the last
+  check and the start. Paid use must therefore be off at the provider itself.
+* A trusted source for the task snapshot and the usage reads is still missing.
 * --item cannot be combined with --on, so a worker started this way cannot be
   linked to a bot's item by worker-start.
 * Other bots could still see that server. A saved pairing is listed for everyone
   using the same Orca pairing store, and they could target it too. It separates
   accounts, not access, and it is not a Ghabs-only permission boundary.
-* It adds no billing guarantee. The usage checks, the approval, the reservation
-  and the independent review would still be needed.
 
-The owner has not decided whether to try it.
-
-## Supervisor contract and missing host support on the shared server
+## Supervisor contract and missing host support
 
 The internal supervise function accepts a protected absolute 0700 directory,
 a trusted host implementation and a clock returning UTC epoch seconds. A
@@ -99,7 +155,8 @@ trusted operator would opt in for one new task by installing a 0600 regular
 enabled.json matching the job fixture in tests/test_ghabs_pilot.py. The
 approval expires within five minutes. It must come from an independent review
 of the task text, caller, run, task revision, workspace identity, permissions,
-model and account alias. Only Ghabs and a single Codex route are accepted. The file is separate from orca_worker's general approval format.
+model, account aliases and pilot server. Only Ghabs and the providers above are
+accepted. The file is separate from orca_worker's general approval format.
 
 The host must derive the snapshot independently from an authenticated Ghabs
 caller and authoritative task and permission records, including the actual
@@ -113,7 +170,8 @@ including a final check for revocation, altered task, existing dispatch,
 account change or permission change. A nonempty byte string by itself proves
 nothing. Never substitute a caller flag, a local shell script that blindly
 runs worker-start, or a previous health snapshot for this host guarantee.
-No such production host is wired in this branch. The fake exists only in tests.
+No such production host is wired in this branch. The pilot adapter does not meet
+this contract in full, because its last check and its start are separate steps.
 
 The supervisor checks the snapshot twice and commits an exclusive fsynced
 per-task reservation before handing that grant back. It checks the full ready
@@ -124,8 +182,8 @@ protected state root across restarts. Withdraw enabled.json and stop invoking
 the supervisor to disable admission. Preserve reservations and inspect any
 in-flight worker separately. No background process requires shutdown.
 
-On the shared server, the smallest remaining platform dependency is a trusted host admission
-operation enforcing those launch conditions, backed by authoritative
+On the shared server, the smallest remaining platform dependency is a trusted
+host admission operation enforcing those launch conditions, backed by authoritative
 account-specific billing and permission controls. A privileged wrapper alone
 cannot create missing provider guarantees. Until these exist and Atlas and
 the coordinator approve separately, use the synthetic rehearsal only.

@@ -8,12 +8,52 @@ import pytest
 from src import ghabs_pilot as p
 
 NOW = 1800000000
+ALIASES = {p.CODEX: "first", p.CLAUDE: "claude", p.ANTIGRAVITY: "agy"}
+
+
+def stamp(seconds):
+    return datetime.fromtimestamp(NOW + seconds, timezone.utc).isoformat()
+
+
+class Claude:
+    def __init__(self):
+        self.account = dict(email="fixture", apiProvider="firstParty")
+        self.row = dict(value="opus", resolvedModel="claude-model")
+        self.limits = dict(five_hour=dict(utilization=10, resets_at=stamp(90)),
+                           seven_day=dict(utilization=20, resets_at=stamp(120)),
+                           seven_day_opus=None, model_scoped=[], extra_usage=dict(is_enabled=False))
+        self.report = dict(subscription_type="max", rate_limits_available=True, rate_limits=self.limits)
+
+    def accountInfo(self):
+        return self.account
+
+    def supportedModels(self):
+        return [self.row]
+
+    def usage(self):
+        return self.report
+
+
+class Antigravity:
+    def __init__(self):
+        self.config = dict(useG1Credits=False)
+        self.bucket = dict(remaining_fraction=0.5, reset_time=stamp(90), reset_in_seconds=90)
+        self.status = dict(product="antigravity", email="fixture", plan_tier="Pro",
+                           model=dict(id="agy-model"), quota={"gemini-weekly": self.bucket})
+
+    def settings(self):
+        return self.config
+
+    def status_line(self):
+        return self.status
 
 
 class FakeHost:
     def __init__(self, job):
         self.job = job
         self.calls = []
+        self.claude = Claude()
+        self.agy = Antigravity()
         self.grant = b"fixture"
         self.model = "primary"
         self.limits = dict(planType="plus", spendControlReached=False, limitId="codex", rateLimitReachedType=None,
@@ -30,9 +70,9 @@ class FakeHost:
     def snapshot(self):
         return dict(snapshot=deepcopy(self.job), state="unstarted", dispatches=[])
 
-    def codex_reader(self, alias):
-        assert alias == "first"
-        return "fixture", self.read
+    def reader(self, provider, alias):
+        assert alias == ALIASES[provider]
+        return "fixture", {p.CODEX: self.read, p.CLAUDE: self.claude, p.ANTIGRAVITY: self.agy}[provider]
 
     def read(self, method, params):
         if method == "account/rateLimits/read":
@@ -53,25 +93,41 @@ class FakeHost:
                                                         "model": route["model"]}}))).encode()
 
 
+def save(path, value):
+    path.write_text(json.dumps(value))
+    path.chmod(0o600)
+
+
+def route(provider, model):
+    return dict(provider=provider, model=model, account_alias=ALIASES[provider])
+
+
+def use(pilot, tmp_path, *routes):
+    pilot.job["routes"] = list(routes)
+    save(tmp_path / "enabled.json", pilot.job)
+
+
 @pytest.fixture
 def pilot(tmp_path):
     tmp_path.chmod(0o700)
     job = dict(bot="Ghabs", task="task_fake", run="run_fake", revision=1,
                worktree="identity:fake", permissions_sha256="a"*64, spec_sha256="b"*64,
                expires=datetime.fromtimestamp(NOW + 90, timezone.utc).isoformat(),
-               routes=[dict(provider=p.PRIMARY, model="primary", account_alias="first")])
+               server=dict(name=p.SERVER, id="00000000-pilot"),
+               routes=[dict(provider=p.CODEX, model="primary", account_alias="first")])
     job["from"] = "orca_session_id:fake"
-    path = tmp_path / "enabled.json"
-    path.write_text(json.dumps(job))
-    path.chmod(0o600)
+    save(tmp_path / "enabled.json", job)
+    save(tmp_path / "confirmations.json", {
+        provider: dict(account_alias=ALIASES[provider], confirmed=list(needed), date=stamp(-60), expires=stamp(3600))
+        for provider, needed in p.OWNER_CONFIRMS.items() if needed})
     return FakeHost(job)
 
 
 def test_primary_and_duplicate(pilot, tmp_path):
-    assert p.supervise(tmp_path, pilot, lambda: NOW) == p.PRIMARY
+    assert p.supervise(tmp_path, pilot, lambda: NOW) == p.CODEX
     with pytest.raises(FileExistsError):
         p.supervise(tmp_path, pilot, lambda: NOW)
-    assert pilot.calls == [p.PRIMARY]
+    assert pilot.calls == [p.CODEX]
 
 
 def test_race_starts_once(pilot, tmp_path):
@@ -82,8 +138,8 @@ def test_race_starts_once(pilot, tmp_path):
             return None
 
     with ThreadPoolExecutor(4) as pool:
-        assert list(pool.map(attempt, range(4))).count(p.PRIMARY) == 1
-    assert pilot.calls == [p.PRIMARY]
+        assert list(pool.map(attempt, range(4))).count(p.CODEX) == 1
+    assert pilot.calls == [p.CODEX]
 
 
 @pytest.mark.parametrize("change", ["account", "model", "unknown", "changed", "bot", "limited",
@@ -223,4 +279,98 @@ def test_codex_second_bucket_blocks(pilot, tmp_path):
 
 def test_codex_single_bucket_is_accepted(pilot, tmp_path):
     pilot.reply["rateLimitsByLimitId"] = {"codex": pilot.limits}
-    assert p.supervise(tmp_path, pilot, lambda: NOW) == p.PRIMARY
+    assert p.supervise(tmp_path, pilot, lambda: NOW) == p.CODEX
+
+
+CLAUDE = route(p.CLAUDE, "claude-model")
+AGY = route(p.ANTIGRAVITY, "agy-model")
+
+
+@pytest.mark.parametrize("chosen", [CLAUDE, AGY])
+def test_other_provider_is_used_only_when_codex_is_out(pilot, tmp_path, chosen):
+    use(pilot, tmp_path, pilot.job["routes"][0], chosen)
+    pilot.limit()
+    assert p.supervise(tmp_path, pilot, lambda: NOW) == chosen["provider"]
+    assert pilot.calls == [chosen["provider"]]
+
+
+def test_doubt_does_not_move_to_the_next_provider(pilot, tmp_path):
+    use(pilot, tmp_path, pilot.job["routes"][0], CLAUDE)
+    blocked(pilot, tmp_path, pilot.limits["credits"], "hasCredits", True)
+
+
+def test_all_providers_out(pilot, tmp_path):
+    use(pilot, tmp_path, pilot.job["routes"][0], CLAUDE, AGY)
+    pilot.limit()
+    pilot.claude.limits["five_hour"]["utilization"] = 100
+    blocked(pilot, tmp_path, pilot.agy.bucket, "remaining_fraction", 0)
+
+
+@pytest.mark.parametrize("path,value", [
+    ("account.email", "other"), ("account.email", MISSING), ("account.apiProvider", "bedrock"),
+    ("account.apiProvider", MISSING), ("account.apiKeySource", "ANTHROPIC_API_KEY"),
+    ("row.resolvedModel", "other"), ("report.subscription_type", None), ("report.subscription_type", "team"),
+    ("report.rate_limits_available", False), ("report.rate_limits", None),
+    ("limits.extra_usage", None), ("limits.extra_usage", MISSING), ("limits.extra_usage", dict(is_enabled=True)),
+    ("limits.extra_usage", dict(is_enabled=None)), ("limits.five_hour", None), ("limits.seven_day", MISSING),
+    ("limits.five_hour", dict(utilization=None, resets_at=stamp(90))),
+    ("limits.five_hour", dict(utilization=1, resets_at=None)),
+    ("limits.five_hour", dict(utilization=1, resets_at=stamp(-1))),
+    ("limits.five_hour", dict(utilization=100, resets_at=stamp(90))),
+    ("limits.seven_day_opus", dict(utilization=100, resets_at=stamp(90))),
+    ("limits.model_scoped", MISSING), ("limits.model_scoped", [dict(utilization=100)])])
+def test_claude_blocks(pilot, tmp_path, path, value):
+    use(pilot, tmp_path, CLAUDE)
+    part, field = path.split(".")
+    blocked(pilot, tmp_path, getattr(pilot.claude, part), field, value)
+
+
+@pytest.mark.parametrize("path,value", [
+    ("config.useG1Credits", True), ("config.useG1Credits", MISSING), ("config.modelProvider", "gemini"),
+    ("config.gcp", {}), ("status.email", "other"), ("status.email", MISSING), ("status.plan_tier", MISSING),
+    ("status.plan_tier", "Workspace"), ("status.model", None), ("status.quota", {}), ("status.quota", MISSING),
+    ("bucket.remaining_fraction", MISSING), ("bucket.remaining_fraction", 0), ("bucket.remaining_fraction", True),
+    ("bucket.disabled", True), ("bucket.reset_time", stamp(-1)), ("bucket.reset_in_seconds", 500),
+    ("bucket.reset_in_seconds", MISSING)])
+def test_antigravity_blocks(pilot, tmp_path, path, value):
+    use(pilot, tmp_path, AGY)
+    part, field = path.split(".")
+    blocked(pilot, tmp_path, getattr(pilot.agy, part), field, value)
+
+
+@pytest.mark.parametrize("provider", [p.CODEX, p.ANTIGRAVITY])
+@pytest.mark.parametrize("field,value", [
+    ("confirmed", []), ("confirmed", ["other"]), ("account_alias", "other"), ("date", MISSING),
+    ("date", stamp(60)), ("expires", stamp(0)), ("expires", stamp(8 * 86400)), ("expires", MISSING)])
+def test_owner_confirmation_blocks(pilot, tmp_path, provider, field, value):
+    if provider == p.ANTIGRAVITY:
+        use(pilot, tmp_path, AGY)
+    path = tmp_path / "confirmations.json"
+    entries = json.loads(path.read_text())
+    if value is MISSING:
+        del entries[provider][field]
+    else:
+        entries[provider][field] = value
+    save(path, entries)
+    blocked(pilot, tmp_path, {}, "unused", None)
+
+
+def test_owner_confirmation_missing_or_withdrawn(pilot, tmp_path):
+    path = tmp_path / "confirmations.json"
+
+    def withdraw(*args):
+        path.unlink()
+        return b"fixture"
+    pilot.authorize_included_only = withdraw
+    for _ in range(2):
+        with pytest.raises((FileNotFoundError, FileExistsError)):
+            p.supervise(tmp_path, pilot, lambda: NOW)
+    assert not pilot.calls
+
+
+@pytest.mark.parametrize("server", [None, {}, dict(name="local", id="00000000-pilot"),
+                                    dict(name=p.SERVER), dict(name=p.SERVER, id="local")])
+def test_server_must_be_approved_by_name_and_id(pilot, tmp_path, server):
+    pilot.job["server"] = server
+    save(tmp_path / "enabled.json", pilot.job)
+    blocked(pilot, tmp_path, {}, "unused", None)
