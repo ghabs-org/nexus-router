@@ -1,6 +1,7 @@
 """One-shot Ghabs admission for a separate pilot Orca server. Dispatch is off by default."""
 import argparse
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -9,14 +10,16 @@ import re
 import stat
 
 from .ghabs_pilot_usage import CLAUDE, CODEX, NAME, REASONS, VALID_SECONDS
-from .orca_worker import AGENTS, instant, private_json, ready_dispatch, require, unique
+from .orca_worker import AGENTS, instant, private_json, ready_dispatch, require, reserve, unique, account_key, project_key
 
 # Every other provider is refused. docs/ghabs-pilot.md says why.
-PILOT_PROVIDERS = (CODEX, CLAUDE)
+ANTIGRAVITY = "google-antigravity"
+PILOT_PROVIDERS = (CODEX, ANTIGRAVITY, CLAUDE)
 SERVER = "ghabs-pilot"
 # What no installed CLI reports. Only the owner can check these in the account settings.
 OWNER_CONFIRMS = {
     CODEX: ("credit_auto_top_up_off",),
+    ANTIGRAVITY: ("paid_overage_off", "credit_auto_reload_off"),
     CLAUDE: ("usage_credits_off", "usage_credit_auto_reload_off"),
 }
 # Settings the owner must confirm on the pilot server; Orca's CLI cannot read them.
@@ -35,6 +38,7 @@ BLOCKERS = (
     "separate_orca_server_never_run",
     "readers_never_run_against_real_programs",
     "no_atomic_account_and_task_check_at_start",
+    "no_verified_antigravity_reader",
 )
 
 
@@ -44,11 +48,14 @@ def digest(value):
 
 def approve_scope(job, current, now):
     """Compare a separately approved snapshot with the authenticated host snapshot."""
-    require(set(job) == {"bot", "from", "task", "run", "spec_sha256", "worktree",
+    require(set(job) == {"project", "item", "bot", "from", "task", "run", "spec_sha256", "worktree",
                          "permissions_sha256", "routes", "expires", "server"})
     require(job["bot"] == "Ghabs" and re.fullmatch(r"task_[a-zA-Z0-9_-]+", job["task"]))
     require(re.fullmatch(r"orca_session_id:[a-zA-Z0-9-]+", job["from"]))
-    require(re.fullmatch(r"identity:[a-zA-Z0-9._-]+", job["worktree"]))
+    require(re.fullmatch(r"identity:wt2:[a-zA-Z0-9][a-zA-Z0-9._-]*:[a-zA-Z0-9][a-zA-Z0-9._-]*", job["worktree"]))
+    require(NAME.fullmatch(job["project"]))
+    require(job["item"] is None or (type(job["item"]) is int and job["item"] > 0
+                                   and job["server"]["id"] == "local"))
     require(re.fullmatch(r"run_[a-zA-Z0-9_-]+", job["run"]))
     # Orca tasks have no revision; the hash of the task text shows any change.
     require(re.fullmatch("[0-9a-f]{64}", job["spec_sha256"]))
@@ -57,10 +64,10 @@ def approve_scope(job, current, now):
     require(current["state"] == "ready" and current["dispatched"] is False)
     require(digest(current["snapshot"]) == digest(job))
     require(set(job["server"]) == {"name", "id"} and job["server"]["name"] == SERVER)
-    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{7,63}", job["server"]["id"]))
+    require(job["server"]["id"] == "local" or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{7,63}", job["server"]["id"]))
     routes = job["routes"]
     providers = [r["provider"] for r in routes]
-    require(providers and len(set(providers)) == len(providers) and set(providers) <= set(PILOT_PROVIDERS))
+    require(providers and tuple(providers) == PILOT_PROVIDERS[:len(providers)])
     for route in routes:
         require(set(route) == {"provider", "account_alias", "model"})
         for field in ("account_alias", "model"):
@@ -99,20 +106,6 @@ def confirmed_until(root, job, route, now):
     return min(ends)
 
 
-def reserve(root, job):
-    # Exclusive durable tombstone, even on lost acknowledgement or process death.
-    name = root / (job["task"] + ".reserved")
-    with os.fdopen(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
-        stream.write(digest(job))
-        stream.flush()
-        os.fsync(stream.fileno())
-    fd = os.open(root, os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def checked(value, route, now):
     """Accept only the allowed fields from a usage reader; anything else counts as a failed read."""
     names = {"provider": route["provider"], "account_alias": route["account_alias"]}
@@ -132,34 +125,77 @@ def record(root, reading):
 
 
 def supervise(root, host, clock):
-    """Internal port for a trusted host. No CLI option loads a host implementation."""
+    """Serialize both placements in one protected admission directory."""
+    private_root(root)
+    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return _admit(root, host, clock)
+    finally:
+        os.close(fd)
+
+
+def _admit(root, host, clock):
     job = approval(root)
-    current = host.snapshot()
-    approve_scope(job, current, clock())
-    if (root / (job["task"] + ".reserved")).exists():
-        raise FileExistsError("attempt already consumed")
-    # Only proven exhaustion moves on to the next provider. Any doubt stops the pilot.
-    for route in job["routes"]:
-        confirmed_until(root, job, route, clock())
-        # The reader finds the account behind the alias in a file that only the owner can write.
-        usage = checked(host.usage(route), route, clock())
-        record(root, usage)
-        if usage["status"] != "limited":
-            break
-    require(usage["status"] == "included")
-    until = usage["time"] + VALID_SECONDS
-    # A host-issued single-use authorization must bind the billing policy, account,
-    # approval, exact task text and model to an atomic compare-and-start.
-    grant = host.authorize_included_only(digest(job), route, usage)
-    require(isinstance(grant, bytes) and grant)
-    require(digest(approval(root)) == digest(job))
+    binding = digest(job)
     approve_scope(job, host.snapshot(), clock())
-    require(clock() < until)
-    reserve(root, job)
-    require(digest(approval(root)) == digest(job))
-    require(clock() < min(until, instant(job["expires"]).timestamp(),
-                          confirmed_until(root, job, route, clock())))
-    receipt = host.compare_and_start(grant, digest(job), route)
+    keys = [job["task"], project_key(job["project"])]
+
+    def available(key):
+        if os.path.lexists(root / (key + ".reserved")):
+            raise FileExistsError("attempt consumed or resource busy")
+
+    for key in keys:
+        available(key)
+
+    def select(log):
+        evidence = []
+        deadlines = [instant(job["expires"]).timestamp()]
+        for route in job["routes"]:
+            account = account_key(route["provider"], route["account_alias"])
+            available(account)
+            deadlines.append(confirmed_until(root, job, route, clock()))
+            usage = checked(host.usage(route), route, clock())
+            if log:
+                record(root, usage)
+            require(usage["status"] in ("included", "limited"))
+            proof = host.subscription(route)
+            expected = dict(route=route, source="direct_provider", subscription_only=True,
+                            paid_usage=False, api_billing=False, switching=False, model_verified=True,
+                            account_verified=True, task_eligible=True)
+            if route["provider"] == ANTIGRAVITY:
+                expected["account_type"] = "personal"
+            observed = proof["time"]
+            now = clock()
+            require(type(observed) in (int, float) and now - VALID_SECONDS < observed <= now)
+            require(digest(proof) == digest(dict(expected, time=observed)))
+            deadlines.append(observed + VALID_SECONDS)
+            evidence.append(dict(usage=usage, subscription=proof))
+            deadlines.append(usage["time"] + VALID_SECONDS)
+            if usage["status"] == "included":
+                require(clock() < min(deadlines))
+                return route, account, evidence, min(deadlines)
+        raise ValueError("no included route")
+
+    route, account, evidence, deadline = select(True)
+    request = dict(job=job, route=route, evidence=evidence, deadline=deadline)
+    seal = digest(request)
+    grant = host.authorize_included_only(request)
+    require(isinstance(grant, bytes) and grant)
+    require(digest(approval(root)) == binding and digest(request) == seal)
+    # Re-read even exhausted predecessors. A recovered primary invalidates this grant.
+    chosen, _, fresh, end = select(False)
+    require(chosen == route and end >= deadline)
+    require(all(b[k]["time"] >= a[k]["time"] for a, b in zip(evidence, fresh) for k in a))
+    approve_scope(job, host.snapshot(), clock())
+    require(clock() < deadline)
+    for key in [*keys, account]:
+        reserve(root, binding, key)
+    require(digest(approval(root)) == binding and digest(request) == seal)
+    for prior in job["routes"][:len(evidence)]:
+        require(confirmed_until(root, job, prior, clock()) >= deadline)
+    require(clock() < deadline)
+    receipt = host.compare_and_start(grant, request)
     ready_dispatch(receipt, job, route["provider"], route["model"])
     effective = json.loads(receipt, object_pairs_hook=unique)["result"]["launch"]["effective"]
     require(effective["agent"] == AGENTS[route["provider"]] and effective["model"] == route["model"])

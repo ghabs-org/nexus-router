@@ -93,11 +93,22 @@ def start(pilot, orca, tmp_path, **options):  # noqa: F811
     route = pilot.job["routes"][0]
     (orca.home / "reading.json").write_text(json.dumps(dict(
         provider=route["provider"], account_alias=route["account_alias"], status="included", reason="ok", time=NOW)))
-    return p.supervise(tmp_path, PilotServer(pilot.job, **options), lambda: NOW)
+    server = PilotServer(pilot.job, **options)
+    class Atomic:
+        snapshot = pilot.snapshot
+        usage = pilot.usage
+        subscription = pilot.subscription
+        authorize_included_only = pilot.authorize_included_only
+
+        def compare_and_start(self, grant, request, argv):
+            assert grant == pilot.grant and p.digest(request) == pilot.seal
+            return server.orca(*argv)
+    server.admission = Atomic()
+    return p.supervise(tmp_path, server, lambda: NOW)
 
 
 @pytest.mark.parametrize("provider,model,agent", [
-    (p.CODEX, "primary", "codex"), (p.CLAUDE, "claude-model", "claude")])
+    (p.CODEX, "primary", "codex")])
 def test_starts_the_exact_agent_once(pilot, orca, tmp_path, provider, model, agent):  # noqa: F811
     pilot.job["routes"] = [dict(provider=provider, model=model, account_alias=ALIASES[provider])]
     assert start(pilot, orca, tmp_path, dispatch=True) == provider
@@ -144,15 +155,10 @@ def test_failed_or_unclear_start_is_never_repeated(pilot, orca, tmp_path, change
     assert len(orca.starts()) == 1
 
 
-def test_grant_is_single_use_and_bound_to_the_route(pilot, orca):  # noqa: F811
-    server, route = PilotServer(pilot.job, dispatch=True), pilot.job["routes"][0]
-    usage = dict(status="included")
-    binding = p.digest(pilot.job)
-    grant = server.authorize_included_only(binding, route, usage)
+def test_dispatch_switch_alone_cannot_issue_grant(pilot, orca):  # noqa: F811
+    server = PilotServer(pilot.job, dispatch=True)
     with pytest.raises(ValueError):
-        server.compare_and_start(grant, binding, dict(route, model="other"))
-    with pytest.raises(ValueError):
-        server.compare_and_start(grant, binding, route)
+        server.authorize_included_only(dict(job=pilot.job))
     assert not orca.starts()
 
 
@@ -161,7 +167,8 @@ def test_supervisor_reads_the_task_and_the_usage_with_fixed_commands(pilot, orca
     reads = [["orchestration", "task-list", "--run", "run_fake", "--json", "--full"],
              ["orchestration", "dispatch-show", "--task", "task_fake", "--json", "--full"]]
     assert [args for args, _ in orca.log() if args[1] in ("task-list", "dispatch-show")] == reads * 2
-    (args, env), = [json.loads(line) for line in (orca.home / "sudo-log").read_text().splitlines()]
+    (args, env), second = [json.loads(line) for line in (orca.home / "sudo-log").read_text().splitlines()]
+    assert second == [args, env]
     assert args == ["-n", "-u", "ghabs-pilot", "--", "/usr/bin/env", "-i", "HOME=/var/lib/ghabs-pilot",
                     "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "/usr/bin/python3", "-I",
                     "/opt/ghabs-pilot/ghabs_pilot_usage.py", p.CODEX, "first", "primary"]
@@ -204,3 +211,66 @@ def test_changed_or_used_task_is_not_started(pilot, orca, tmp_path, change):  # 
     with pytest.raises(ValueError):
         start(pilot, orca, tmp_path, dispatch=True)
     assert not orca.starts() and not (orca.home / "sudo-log").exists()
+
+
+def test_local_item_keeps_context(pilot, orca, tmp_path):  # noqa: F811
+    pilot.job.update(item=23, server=dict(name=p.SERVER, id="local"))
+    path = tmp_path / "confirmations.json"
+    entries = json.loads(path.read_text())
+    entries["pilot-server"]["server_id"] = "local"
+    save(path, entries)
+    assert start(pilot, orca, tmp_path, dispatch=True) == p.CODEX
+    args, = orca.starts()
+    assert "--on" not in args and args[2:6] == ["--environment", "local", "--item", "23"]
+    for field in ("from", "task", "worktree"):
+        assert args[args.index("--" + field) + 1] == pilot.job[field]
+
+
+def test_changed_request_consumes_pending_grant(pilot, orca):  # noqa: F811
+    server = PilotServer(pilot.job, dispatch=True, admission=pilot)
+    request = dict(job=pilot.job, route=pilot.job["routes"][0])
+    token = server.authorize_included_only(request)
+    with pytest.raises(ValueError):
+        server.compare_and_start(token, dict(request, route={}))
+    with pytest.raises(ValueError):
+        server.compare_and_start(token, request)
+    assert not orca.starts()
+
+
+class Admission:
+    """Grants every request and records what it was asked to start."""
+
+    def __init__(self, change=None):
+        self.change, self.started = change, []
+
+    def authorize_included_only(self, request):
+        if self.change:
+            self.change(request)
+        return b"grant"
+
+    def compare_and_start(self, grant, request, argv):
+        self.started.append(argv)
+        return b"{}"
+
+
+def test_linked_item_never_starts_on_another_server(pilot, orca):  # noqa: F811
+    for item, starts in ((None, 1), (7, 0)):
+        job = dict(pilot.job, item=item)
+        admission = Admission()
+        server = PilotServer(job, dispatch=True, admission=admission)
+        request = dict(job=job, route=job["routes"][0])
+        grant = server.authorize_included_only(request)
+        if starts:
+            server.compare_and_start(grant, request)
+        else:
+            with pytest.raises(ValueError):
+                server.compare_and_start(grant, request)
+        assert len(admission.started) == starts
+
+
+def test_request_altered_while_being_granted_is_refused(pilot, orca):  # noqa: F811
+    admission = Admission(lambda request: request["route"].update(model="other"))
+    server = PilotServer(pilot.job, dispatch=True, admission=admission)
+    with pytest.raises(ValueError):
+        server.authorize_included_only(dict(job=pilot.job, route=dict(pilot.job["routes"][0])))
+    assert server.pending is None and not admission.started
