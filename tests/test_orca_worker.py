@@ -1,14 +1,18 @@
 from datetime import datetime, timedelta, timezone
+import fcntl
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from threading import Thread
 
 import pytest
 
-from src import orca_worker as worker
+from src import ghabs_pilot, orca_worker as worker
+from tests.test_ghabs_pilot import NOW as PILOT_NOW, pilot  # noqa: F401
 
 NOW = datetime.now(timezone.utc)
 PRIMARY, BACKUP = "openai-codex", "github-copilot"
@@ -29,7 +33,8 @@ def approve(job, root=None, path=None, **changes):
 
 
 def receipt(**changes):
-    result = dict(state="ready", taskId="task_example", dispatchId="ctx_example")
+    result = dict(state="ready", taskId="task_example", dispatchId="ctx_example",
+                  launch=dict(effective=dict(agent="codex", model="mock")))
     result.update(changes)
     return json.dumps(dict(ok=True, result=result)).encode()
 
@@ -43,7 +48,7 @@ def setup(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     db = sqlite3.connect(path, isolation_level=None)
     db.executescript(Path("src/schema.sql").read_text())
-    job = dict(task="task_example", approved=True, worktree="path:/fake tree", item=12,
+    job = dict(project="router", task="task_example", approved=True, worktree="path:/fake tree", item=12,
                bot="Router", role="build", requires=["tools"], routes=[],
                expires=(NOW + timedelta(minutes=10)).isoformat())
     job["from"] = "orca_session_id:abc-123"
@@ -59,7 +64,12 @@ def setup(tmp_path, monkeypatch):
 
     def fake(args, **kwargs):
         calls.append(args)
-        return subprocess.CompletedProcess(args, 0, receipt(dispatchId="ctx_retry" if "--retry-of" in args else "ctx_example"))
+        details = dict(agent=args[args.index("--agent") + 1], model="mock")
+        retry = dict(dispatchId="ctx_retry", retryOf="ctx_example") if "--retry-of" in args else {}
+        task = args[args.index("--task") + 1]
+        if task == "task_second":
+            retry = dict(dispatchId="ctx_second")
+        return subprocess.CompletedProcess(args, 0, receipt(taskId=task, launch=dict(effective=details), **retry))
 
     monkeypatch.setattr(worker.subprocess, "run", fake)
     yield db, job, calls
@@ -191,11 +201,11 @@ def test_cli_demo(tmp_path):
     stub = tmp_path / "orca"
     stub.write_text('#!/bin/sh\necho "$@" >> "$TRACE"\necho private-output >&2\n')
     with stub.open("a") as stream:
-        stream.write("echo '" + receipt(taskId="task_demo").decode() + "'\n")
+        stream.write("echo '" + receipt(taskId="task_demo", launch=dict(effective=dict(agent="copilot", model="mock"))).decode() + "'\n")
     stub.chmod(0o700)
     job = tmp_path / "job.json"
     job.write_text(json.dumps({
-        "from": "orca_session_id:abc", "task": "task_demo", "worktree": "path:/demo",
+        "from": "orca_session_id:abc", "task": "task_demo", "project": "router", "worktree": "path:/demo",
         "approved": True, "expires": (NOW + timedelta(minutes=10)).isoformat(),
         "role": "build", "bot": "Router", "requires": ["tools"],
         "routes": [dict(provider=p, model="mock", bot="Router", role="build",
@@ -263,7 +273,11 @@ def test_changed_approval(setup):
     b"", b"bad", b"{}", b'{"ok":true,"result":null}', receipt(dispatchId=None),
     receipt(dispatchId="other"), receipt(taskId="task_other"), receipt(state="failed"),
     receipt(state="outcome_unknown"), receipt(failedStage="start"), receipt(lastError="error"),
-    receipt(launch={"effective": {"model": "other"}}),
+    b'{"ok":true,"result":{"state":"ready","taskId":"task_example","dispatchId":"ctx_example"}}',
+    receipt(launch={}), receipt(launch=None), receipt(launch={"requested": {"agent": "codex", "model": "mock"}}),
+    receipt(launch={"effective": {"agent": "codex"}}), receipt(launch={"effective": {"model": "mock"}}),
+    receipt(launch={"effective": {"agent": "other", "model": "mock"}}), receipt(retryOf="ctx_other"),
+    receipt(launch={"effective": {"agent": "codex", "model": "other"}}),
     receipt().replace(b'"ready"', b'"failed","state":"ready"'),
     receipt().replace(b'"ok": true', b'"ok": false'),
     receipt().replace(b'"ok": true', b'"ok": true,"dispatchId":"ctx_other"'),
@@ -346,3 +360,185 @@ def test_account_change_invalidates_retry(setup):
     data["providers"][BACKUP].update(account="replacement", observation_account="replacement")
     path.write_text(json.dumps(data))
     assert worker.plan(job, NOW)["recommendation"] is None
+
+
+def test_shared_account_claim_stops_generic_start(setup):
+    _, job, calls = setup
+    worker.reserve(worker.STATE_ROOT / "orca", "fixture", worker.account_key(PRIMARY, PRIMARY))
+    assert worker.launch(job, worker.plan(job, NOW)) == worker.STOP
+    assert not calls
+
+
+def test_generic_approval_cannot_launch_ghabs(setup):
+    _, job, calls = setup
+    job["bot"] = "Ghabs"
+    for route in job["routes"]:
+        route["bot"] = "Ghabs"
+    approve(job)
+    assert worker.launch(job, worker.plan(job, NOW)) == worker.STOP
+    assert not calls
+
+
+def test_generic_rechecks_recommendation_after_waiting(setup):
+    db, job, calls = setup
+    result = worker.plan(job, NOW)
+    exhaust(db)
+    assert worker.launch(job, result) == worker.STOP
+    assert not calls
+
+
+@pytest.mark.parametrize("pilot_first", [False, True])
+def test_shared_project_excludes_distinct_tasks_and_accounts(setup, pilot, tmp_path, pilot_first):  # noqa: F811
+    _, job, calls = setup
+    root = tmp_path / "orca"
+    root.chmod(0o700)
+    for name in ("enabled.json", "confirmations.json"):
+        (tmp_path / name).rename(root / name)
+    job["project"] = "Router"
+    approve(job)
+    if pilot_first:
+        assert ghabs_pilot.supervise(root, pilot, lambda: PILOT_NOW) == PRIMARY
+        assert worker.launch(job, worker.plan(job, NOW)) == worker.STOP
+        assert not calls
+    else:
+        assert worker.launch(job, worker.plan(job, NOW))["status"] == "ready"
+        with pytest.raises(FileExistsError):
+            ghabs_pilot.supervise(root, pilot, lambda: PILOT_NOW)
+        assert not pilot.calls
+
+
+def test_generic_project_claim_and_independent_project(setup):
+    db, job, calls = setup
+    assert worker.launch(job, worker.plan(job, NOW))["status"] == "ready"
+    exhaust(db)
+    job["task"] = "task_second"
+    approve(job)
+    assert worker.launch(job, worker.plan(job, NOW)) == worker.STOP
+    assert len(calls) == 1
+    assert not (worker.STATE_ROOT / "orca" / "task_second.reserved").exists()
+    job["project"] = "different"
+    approve(job)
+    assert worker.launch(job, worker.plan(job, NOW))["status"] == "ready"
+    assert len(calls) == 2
+
+
+def test_missing_project_refused(setup):
+    _, job, calls = setup
+    del job["project"]
+    approve(job)
+    with pytest.raises(ValueError):
+        worker.plan(job, NOW)
+    assert not calls
+
+
+def test_revocation_during_sqlite_wait(setup, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    _, job, calls = setup
+    result = worker.plan(job, NOW)
+    path = worker.STATE_ROOT / "orca" / "starts.sqlite"
+    connect = sqlite3.connect
+    waiting = Event()
+
+    class Observed(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql == "BEGIN IMMEDIATE":
+                waiting.set()
+            return super().execute(sql, *args)
+
+    with connect(path) as blocker, ThreadPoolExecutor(1) as pool:
+        blocker.execute("CREATE TABLE starts(task, retry, provider, binding, ready DEFAULT 0, dispatch)")
+        blocker.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, factory=Observed, **kw))
+        attempt = pool.submit(worker.launch, job, result)
+        try:
+            assert waiting.wait(3)
+            approve(job, approvals_verified=False)
+        finally:
+            blocker.commit()
+        assert attempt.result() == worker.STOP
+    assert not calls
+
+
+@pytest.mark.parametrize("stage", ["plan", "reserve"])
+@pytest.mark.parametrize("change", ["job", "source", "approval", "settled", "removed"])
+def test_revocation_before_spawn(setup, monkeypatch, stage, change):
+    db, job, calls = setup
+    if change == "settled":
+        assert worker.launch(job, worker.plan(job, NOW))["status"] == "ready"
+        exhaust(db)
+        job["retry"] = dict(dispatch="ctx_example", provider=PRIMARY, reason="quota",
+                            state="failed_before_execution")
+        calls.clear()
+    path = approve(job)
+    result = worker.plan(job, NOW)
+    original = getattr(worker, stage)
+
+    def revoke(*args):
+        value = original(*args)
+        if change == "removed":
+            path.unlink(missing_ok=True)
+        else:
+            data = json.loads(path.read_text())
+            if change == "job":
+                data["job"]["item"] = 99
+            elif change == "source":
+                data["source"] = "inferred"
+            elif change == "approval":
+                data["approvals_verified"] = False
+            else:
+                data["settled_zero_effects_verified"] = False
+            path.write_text(json.dumps(data))
+        return value
+
+    monkeypatch.setattr(worker, stage, revoke)
+    assert worker.launch(job, result) == worker.STOP
+    assert not calls
+    if stage == "reserve":
+        approve(job)
+        assert worker.plan(job, NOW)["recommendation"] is None
+
+
+@pytest.mark.parametrize("link", [{}, dict(retryOf=None), dict(retryOf="ctx_wrong")])
+def test_retry_must_prove_linkage(setup, monkeypatch, link):
+    db, job, _ = setup
+    assert worker.launch(job, worker.plan(job, NOW))["status"] == "ready"
+    exhaust(db)
+    job["retry"] = dict(dispatch="ctx_example", provider=PRIMARY, reason="quota",
+                        state="failed_before_execution")
+    approve(job)
+    output = receipt(dispatchId="ctx_retry", launch=dict(effective=dict(agent="copilot", model="mock")), **link)
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(args, 0, output))
+    assert worker.launch(job, worker.plan(job, NOW)) == worker.STOP
+    with sqlite3.connect(worker.STATE_ROOT / "orca" / "starts.sqlite") as ledger:
+        assert ledger.execute("SELECT ready, dispatch FROM starts WHERE retry=1").fetchone() == (0, None)
+    assert worker.plan(job, NOW)["recommendation"] is None
+
+
+def test_verified_retry_cannot_take_another_project_claim(setup):
+    db, job, calls = setup
+    assert worker.launch(job, worker.plan(job, NOW))["status"] == "ready"
+    exhaust(db)
+    job["retry"] = dict(dispatch="ctx_example", provider=PRIMARY, reason="quota",
+                        state="failed_before_execution")
+    approve(job)
+    claim = worker.STATE_ROOT / "orca" / (worker.project_key(job["project"]) + ".reserved")
+    claim.write_text("different-task-binding")
+    assert worker.launch(job, worker.plan(job, NOW)) == worker.STOP
+    assert len(calls) == 1 and claim.read_text() == "different-task-binding"
+
+
+def test_generic_start_waits_for_the_shared_lock(setup):
+    _, job, calls = setup
+    result = worker.plan(job, NOW)
+    directory = worker.STATE_ROOT / "orca"
+    held = os.open(directory, os.O_DIRECTORY)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    attempt = Thread(target=worker.launch, args=(job, result))
+    attempt.start()
+    attempt.join(0.3)
+    assert attempt.is_alive() and not calls and not list(directory.glob("*.reserved"))
+    os.close(held)
+    attempt.join(10)
+    assert len(calls) == 1

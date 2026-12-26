@@ -2,10 +2,9 @@
 import hashlib
 import json
 import os
-import secrets
 import subprocess
 
-from .ghabs_pilot import SERVER, digest
+from .ghabs_pilot import ANTIGRAVITY, SERVER, digest
 from .ghabs_pilot_usage import PILOT_HOME, PILOT_USER, SECONDS, Program
 from .orca_worker import AGENTS, require, unique
 
@@ -55,9 +54,10 @@ def read_task(run, task):
 class PilotServer:
     """Host for ghabs_pilot.supervise. Nothing in this repository passes dispatch=True."""
 
-    def __init__(self, job, dispatch=False, run=subprocess.run):
+    def __init__(self, job, dispatch=False, run=subprocess.run, admission=None):
         self.job, self.dispatch, self.run = json.loads(json.dumps(job)), dispatch, run
-        self.grant = None
+        self.admission = admission
+        self.pending = None
 
     def orca(self, *args):
         reply = self.run(["orca", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -71,17 +71,26 @@ class PilotServer:
         return envelope["result"]
 
     def snapshot(self):
-        """Task, run and text hash as read now. The start command itself enforces the rest of the job."""
-        require(self.dispatch is True)
+        """Cross-check the authenticated admission snapshot against the shared task reader."""
+        require(self.dispatch is True and self.admission is not None)
         task = read_task(self.job["run"], self.job["task"])
-        measured = {key: task[key] for key in ("task", "run", "spec_sha256")}
-        return {"snapshot": {**self.job, **measured}, "state": task["state"], "dispatched": task["dispatched"]}
+        current = self.admission.snapshot()
+        require(current["state"] == task["state"] and current["dispatched"] is task["dispatched"])
+        require(all(current["snapshot"][key] == task[key] for key in ("task", "run", "spec_sha256")))
+        return current
 
     def usage(self, route):
         """One short process per read. The supervisor checks the reply before it uses or logs it."""
         require(self.dispatch is True and route in self.job["routes"])
+        require(self.admission is not None)
+        if route["provider"] == ANTIGRAVITY or self.job["server"]["id"] == "local":
+            return self.admission.usage(route)
         return run_reader([SUDO, *USAGE_READER, route["provider"], route["account_alias"], route["model"]],
                           SECONDS + 10, 4096)
+
+    def subscription(self, route):
+        require(self.dispatch is True and self.admission is not None)
+        return self.admission.subscription(route)
 
     def check_server(self):
         """The saved entry must have the approved id, name and address, and not the shared server's id.
@@ -98,21 +107,35 @@ class PilotServer:
         require(isinstance(shared, str) and shared)
         require(isinstance(saved["runtimeId"], str) and saved["runtimeId"] not in ("", shared))
 
-    def authorize_included_only(self, binding, route, usage):
-        require(self.dispatch is True)
-        require(binding == digest(self.job) and route in self.job["routes"] and usage["status"] == "included")
-        self.check_server()
-        token = secrets.token_bytes(32)
-        self.grant = (token, binding, digest(route))
+    def authorize_included_only(self, request):
+        require(self.dispatch is True and self.admission is not None)
+        require(digest(request["job"]) == digest(self.job))
+        if self.job["server"]["id"] != "local":
+            self.check_server()
+        require(self.pending is None)
+        seal = digest(request)
+        token = self.admission.authorize_included_only(request)
+        require(isinstance(token, bytes) and token and digest(request) == seal)
+        self.pending = (token, seal)
         return token
 
-    def compare_and_start(self, grant, binding, route):
-        """Not atomic: Orca cannot tie the account or task text to the start."""
-        issued, self.grant = self.grant, None
-        require(self.dispatch is True and issued == (grant, binding, digest(route)))
-        self.check_server()
-        # One start. No --retry-of, --retry-request or --item, and no second attempt on failure.
-        return self.orca("orchestration", "worker-start", "--on", self.job["server"]["id"],
-                         "--from", self.job["from"], "--task", self.job["task"],
-                         "--worktree", self.job["worktree"], "--agent", AGENTS[route["provider"]],
-                         "--model", route["model"], "--json", "--full")
+    def compare_and_start(self, grant, request):
+        """Only the trusted issuer may consume the grant and start under its transaction."""
+        require(self.dispatch is True and self.admission is not None)
+        pending, self.pending = self.pending, None
+        require(digest(request["job"]) == digest(self.job))
+        require(pending == (grant, digest(request)))
+        route = request["route"]
+        server = self.job["server"]["id"]
+        if server == "local":
+            placement = ["--environment", "local"]
+            if self.job["item"] is not None:
+                placement.extend(["--item", str(self.job["item"])])
+        else:
+            require(self.job["item"] is None)
+            self.check_server()
+            placement = ["--on", server]
+        argv = ["orchestration", "worker-start", *placement, "--from", self.job["from"],
+                "--task", self.job["task"], "--worktree", self.job["worktree"],
+                "--agent", AGENTS[route["provider"]], "--model", route["model"], "--json", "--full"]
+        return self.admission.compare_and_start(grant, request, argv)

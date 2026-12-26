@@ -11,6 +11,14 @@ The demo uses a temporary SQLite database and a fake Orca executable as the only
 command on PATH. It shows a zero balance on Codex, a Copilot recommendation over
 CLI and MCP, one successful mock dispatch, then duplicate suppression.
 
+Ghabs jobs are excluded from this generic launcher. See [pilot admission](ghabs-pilot.md).
+The two adapters share the local directory lock and durable task, project and account
+reservations under NEXUS_ROUTER_STATE_ROOT/orca. Use the same canonical account
+aliases and canonical project identifiers for both, even across worktrees. Reconcile existing launches before migration. A ready receipt
+or a timeout leaves the project and account reserved until a trusted operator verifies
+settlement and retires both claim files under the lock. Preserve task files
+and the SQLite ledger. Check and MCP recommendations do not acquire a slot.
+
 ## Activation boundary
 
 Nothing is installed or intercepted. A trusted local supervisor can invoke the
@@ -52,7 +60,7 @@ standalone tasks. Use an exact existing local worktree selector.
 
 ```json
 {
-  "task": "task_example", "from": "orca_session_id:abc", "item": 12,
+  "project": "nexus-router", "task": "task_example", "from": "orca_session_id:abc", "item": 12,
   "worktree": "path:/approved/worktree", "expires": "2026-01-01T00:00:00Z",
   "approved": false, "bot": "Router", "role": "build", "requires": ["tools"],
   "routes": [
@@ -128,13 +136,15 @@ receipt validator checks dispatchId, taskId and state. A synthetic minimal
 success fixture is shown below. No real launch was used to obtain it.
 
 ```json
-{"ok":true,"result":{"state":"ready","taskId":"task_example","dispatchId":"ctx_example"}}
+{"ok":true,"result":{"state":"ready","taskId":"task_example","dispatchId":"ctx_example","launch":{"effective":{"agent":"codex","model":"replace-me"}}}}
 ```
 
 Only exit zero with a matching ready receipt can atomically set the existing
 reservation's dispatch ID and ready flag. Raw subprocess output is never
 logged or returned. Ready does not establish completion or zero effects.
-Legacy ledgers without dispatch proof are blocked. Reconcile them manually
+The effective agent and model must match, as must requested details when
+present. A retry must explicitly name the original dispatch in retryOf.
+Earlier ledger bindings cannot authorize retries under these checks. Reconcile them manually
 and preserve their consumed attempts before any migration.
 
 ## Interrupted work and opt-out
@@ -148,7 +158,7 @@ effects. Check approvals again. Only then add this field to the same job,
 renew expiry and replace the independent approval with the exact updated job
 and top-level `settled_zero_effects_verified: true`. Invoke start once.
 The supervisor must establish settled failure and zero effects externally.
-The wrapper checks that attestation and the exact original dispatch ID,
+A verified retry may retain its own project reservation. The wrapper checks that attestation and the exact original dispatch ID,
 task, job binding, account proofs and database path. It never polls for
 interruptions or automatically replays a partially executed task.
 

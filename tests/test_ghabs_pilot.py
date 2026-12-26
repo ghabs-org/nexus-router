@@ -1,14 +1,17 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
+import fcntl
 import json
+import os
+from threading import Thread
 
 import pytest
 
 from src import ghabs_pilot as p, ghabs_pilot_usage as u
 
 NOW = 1800000000
-ALIASES = {p.CODEX: "first", p.CLAUDE: "claude"}
+ALIASES = {p.ANTIGRAVITY: "second", p.CODEX: "first", p.CLAUDE: "claude"}
 
 
 def stamp(seconds):
@@ -37,6 +40,7 @@ class FakeHost:
         self.calls = []
         self.claude = Claude()
         self.grant = b"fixture"
+        self.google = "limited"
         self.model = "primary"
         self.limits = dict(planType="plus", spendControlReached=False, limitId="codex", rateLimitReachedType=None,
                            credits=dict(hasCredits=False, unlimited=False, balance=None), individualLimit=None,
@@ -55,9 +59,19 @@ class FakeHost:
 
     def usage(self, route):
         assert route["account_alias"] == ALIASES[route["provider"]]
+        if route["provider"] == p.ANTIGRAVITY:
+            return u.reading(p.ANTIGRAVITY, "second", lambda started: self.google, lambda: NOW)
         judge, ask = {p.CODEX: (u.codex_usage, self.read), p.CLAUDE: (u.claude_usage, self.claude.ask)}[route["provider"]]
         return u.reading(route["provider"], route["account_alias"],
                          lambda started: judge(ask, "fixture", route["model"], started), lambda: NOW)
+
+    def subscription(self, route):
+        proof = dict(route=route, source="direct_provider", subscription_only=True,
+                     paid_usage=False, api_billing=False, switching=False, model_verified=True,
+                     account_verified=True, task_eligible=True, time=NOW)
+        if route["provider"] == p.ANTIGRAVITY:
+            proof["account_type"] = "personal"
+        return proof
 
     def read(self, method, params):
         if method == "account/read":
@@ -67,12 +81,13 @@ class FakeHost:
         assert method == "model/list"
         return dict(nextCursor=None, data=[dict(id=self.model, model=self.model, hidden=False)])
 
-    def authorize_included_only(self, binding, route, usage):
-        assert binding == p.digest(self.job)
+    def authorize_included_only(self, request):
+        self.seal = p.digest(request)
         return self.grant
 
-    def compare_and_start(self, grant, binding, route):
-        assert grant == self.grant and binding == p.digest(self.job)
+    def compare_and_start(self, grant, request):
+        assert grant == self.grant and self.seal == p.digest(request)
+        route = request["route"]
         self.calls.append(route["provider"])
         return json.dumps(dict(ok=True, result=dict(dispatchId="ctx_fake", state="ready",
                                                     taskId=self.job["task"], launch={"effective": {
@@ -98,7 +113,7 @@ def use(pilot, tmp_path, *routes):
 def pilot(tmp_path):
     tmp_path.chmod(0o700)
     job = dict(bot="Ghabs", task="task_fake", run="run_fake",
-               worktree="identity:fake", permissions_sha256=p.digest(p.PERMISSIONS), spec_sha256="b"*64,
+               project="router", item=None, worktree="identity:wt2:local:fake", permissions_sha256=p.digest(p.PERMISSIONS), spec_sha256="b"*64,
                expires=datetime.fromtimestamp(NOW + 90, timezone.utc).isoformat(),
                server=dict(name=p.SERVER, id="00000000-pilot"),
                routes=[dict(provider=p.CODEX, model="primary", account_alias="first")])
@@ -215,7 +230,7 @@ def test_reset_during_authorization(pilot, tmp_path):
 @pytest.mark.parametrize("limited", [False, True])
 @pytest.mark.parametrize("place", [lambda codex, other: [other], lambda codex, other: [codex, other],
                                    lambda codex, other: [other, codex]])
-@pytest.mark.parametrize("provider", ["github-copilot", "google-antigravity", "opencode"])
+@pytest.mark.parametrize("provider", ["github-copilot", "gemini", "opencode"])
 def test_other_providers_are_always_refused(pilot, tmp_path, provider, place, limited):
     if limited:
         pilot.limit()
@@ -296,23 +311,24 @@ def test_codex_single_bucket_is_accepted(pilot, tmp_path):
     assert p.supervise(tmp_path, pilot, lambda: NOW) == p.CODEX
 
 
+GOOGLE = route(p.ANTIGRAVITY, "google-model")
 CLAUDE = route(p.CLAUDE, "claude-model")
 
 
 def test_claude_is_used_only_when_codex_is_out(pilot, tmp_path):
-    use(pilot, tmp_path, pilot.job["routes"][0], CLAUDE)
+    use(pilot, tmp_path, pilot.job["routes"][0], GOOGLE, CLAUDE)
     pilot.limit()
     assert p.supervise(tmp_path, pilot, lambda: NOW) == p.CLAUDE
     assert pilot.calls == [p.CLAUDE]
 
 
 def test_doubt_does_not_move_to_the_next_provider(pilot, tmp_path):
-    use(pilot, tmp_path, pilot.job["routes"][0], CLAUDE)
+    use(pilot, tmp_path, pilot.job["routes"][0], GOOGLE, CLAUDE)
     blocked(pilot, tmp_path, pilot.limits["credits"], "hasCredits", True)
 
 
 def test_all_providers_out(pilot, tmp_path):
-    use(pilot, tmp_path, pilot.job["routes"][0], CLAUDE)
+    use(pilot, tmp_path, pilot.job["routes"][0], GOOGLE, CLAUDE)
     pilot.limit()
     blocked(pilot, tmp_path, pilot.claude.limits["five_hour"], "utilization", 100)
 
@@ -334,7 +350,8 @@ def test_all_providers_out(pilot, tmp_path):
     ("limits.new_window", dict(utilization=100, resets_at=stamp(90))), ("limits.new_window", "full"),
     ("limits.new_window", dict(utilization=None))])
 def test_claude_blocks(pilot, tmp_path, path, value):
-    use(pilot, tmp_path, CLAUDE)
+    pilot.limit()
+    use(pilot, tmp_path, pilot.job["routes"][0], GOOGLE, CLAUDE)
     part, field = path.split(".")
     blocked(pilot, tmp_path, getattr(pilot.claude, part), field, value)
 
@@ -362,13 +379,14 @@ def test_a_reading_with_anything_unexpected_stops_and_is_not_logged(pilot, tmp_p
 
 
 def test_log_has_only_the_allowed_fields(pilot, tmp_path):
-    use(pilot, tmp_path, pilot.job["routes"][0], CLAUDE)
+    use(pilot, tmp_path, pilot.job["routes"][0], GOOGLE, CLAUDE)
     pilot.limit()
     p.supervise(tmp_path, pilot, lambda: NOW)
     log = tmp_path / "pilot.log"
     assert log.stat().st_mode & 0o777 == 0o600 and "fixture" not in log.read_text()
     assert [json.loads(line) for line in log.read_text().splitlines()] == [
         dict(provider=p.CODEX, account_alias="first", status="limited", reason="window_full", time=NOW),
+        dict(provider=p.ANTIGRAVITY, account_alias="second", status="limited", reason="window_full", time=NOW),
         dict(provider=p.CLAUDE, account_alias="claude", status="included", reason="ok", time=NOW)]
 
 
@@ -386,7 +404,8 @@ def test_only_a_ready_task_without_a_dispatch_starts(pilot, tmp_path, change):
     ("date", stamp(60)), ("expires", stamp(0)), ("expires", stamp(8 * 86400)), ("expires", MISSING)])
 def test_owner_confirmation_blocks(pilot, tmp_path, provider, field, value):
     if provider == p.CLAUDE:
-        use(pilot, tmp_path, CLAUDE)
+        pilot.limit()
+    use(pilot, tmp_path, pilot.job["routes"][0], GOOGLE, CLAUDE)
     path = tmp_path / "confirmations.json"
     entries = json.loads(path.read_text())
     if value is MISSING:
@@ -453,3 +472,104 @@ def test_server_must_be_approved_by_name_and_id(pilot, tmp_path, server):
     pilot.job["server"] = server
     save(tmp_path / "enabled.json", pilot.job)
     blocked(pilot, tmp_path, {}, "unused", None)
+
+
+def test_antigravity_before_claude(pilot, tmp_path):
+    pilot.limit()
+    pilot.google = "included"
+    use(pilot, tmp_path, pilot.job["routes"][0], GOOGLE, CLAUDE)
+    assert p.supervise(tmp_path, pilot, lambda: NOW) == p.ANTIGRAVITY
+    assert pilot.calls == [p.ANTIGRAVITY]
+
+
+@pytest.mark.parametrize("bad", [
+    dict(paid_usage=True), dict(api_billing=True), dict(subscription_only=1), dict(switching=True),
+    dict(time=NOW - 60), dict(time=NOW + 1), dict(source="statusline"), dict(account_type="workspace"),
+    dict(route=CLAUDE), dict(account_verified=False), dict(task_eligible=None), dict(model_verified=False)])
+def test_bad_proof_on_second_read_blocks_even_exhausted_google(pilot, tmp_path, bad):
+    pilot.limit()
+    use(pilot, tmp_path, pilot.job["routes"][0], GOOGLE, CLAUDE)
+    original = pilot.subscription
+
+    def change(route):
+        proof = original(route)
+        if hasattr(pilot, "seal") and route == GOOGLE:
+            proof.update(bad)
+        return proof
+
+    pilot.subscription = change
+    blocked(pilot, tmp_path, {}, "unused", None)
+
+
+def test_primary_reset_cancels_authorized_fallback(pilot, tmp_path):
+    pilot.limit()
+    use(pilot, tmp_path, pilot.job["routes"][0], GOOGLE, CLAUDE)
+    authorize = pilot.authorize_included_only
+
+    def reset(request):
+        pilot.reply.update(ordinaryUsageAllowed=True)
+        pilot.limits.update(rateLimitReachedType=None)
+        pilot.limits["primary"]["usedPercent"] = 0
+        return authorize(request)
+
+    pilot.authorize_included_only = reset
+    blocked(pilot, tmp_path, {}, "unused", None)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("worktree", "identity:fake"), ("worktree", "identity:wt2:host:instance:extra"),
+    ("worktree", "identity:wt2::instance"), ("item", 7), ("item", True), ("project", ""),
+    ("routes", [CLAUDE]), ("routes", [GOOGLE, CLAUDE])])
+def test_invalid_scope(pilot, tmp_path, field, value):
+    pilot.job[field] = value
+    save(tmp_path / "enabled.json", pilot.job)
+    blocked(pilot, tmp_path, {}, "unused", None)
+
+
+@pytest.mark.parametrize("same_project", [True, False])
+def test_unsettled_claim_spans_tasks_and_placements(pilot, tmp_path, same_project):
+    assert p.supervise(tmp_path, pilot, lambda: NOW) == p.CODEX
+    pilot.job.update(task="task_next", item=8, server=dict(name=p.SERVER, id="local"))
+    path = tmp_path / "confirmations.json"
+    entries = json.loads(path.read_text())
+    entries["pilot-server"]["server_id"] = "local"
+    if same_project:
+        pilot.job["routes"][0]["account_alias"] = "other"
+        entries[p.CODEX]["account_alias"] = "other"
+    else:
+        pilot.job["project"] = "other"
+    save(path, entries)
+    save(tmp_path / "enabled.json", pilot.job)
+    with pytest.raises(FileExistsError):
+        p.supervise(tmp_path, pilot, lambda: NOW)
+    assert pilot.calls == [p.CODEX]
+
+
+def test_pilot_waits_for_the_shared_lock(pilot, tmp_path):
+    held = os.open(tmp_path, os.O_DIRECTORY)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    attempt = Thread(target=p.supervise, args=(tmp_path, pilot, lambda: NOW))
+    attempt.start()
+    attempt.join(0.3)
+    assert attempt.is_alive() and not pilot.calls and not list(tmp_path.glob("*.reserved"))
+    os.close(held)
+    attempt.join(10)
+    assert pilot.calls == [p.CODEX]
+
+
+@pytest.mark.parametrize("change", ["removed", "altered"])
+def test_approval_withdrawn_while_reserving_stops_the_start(pilot, tmp_path, monkeypatch, change):
+    original = p.reserve
+
+    def withdraw(*args):
+        original(*args)
+        if change == "removed":
+            (tmp_path / "enabled.json").unlink(missing_ok=True)
+        else:
+            save(tmp_path / "enabled.json", dict(pilot.job, spec_sha256="c" * 64))
+
+    monkeypatch.setattr(p, "reserve", withdraw)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        p.supervise(tmp_path, pilot, lambda: NOW)
+    # The attempt stays consumed: a person must look at it before anything starts again.
+    assert not pilot.calls and list(tmp_path.glob("*.reserved"))

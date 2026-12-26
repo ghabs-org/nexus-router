@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -97,7 +98,8 @@ def private_json(path):
 
 def binding(job, approval):
     immutable = {k: v for k, v in job.items() if k not in ("retry", "expires")}
-    immutable.update(providers=approval["providers"], database=approval["database"])
+    # Earlier ledger rows could be marked ready without effective launch details.
+    immutable.update(receipt_version=2, providers=approval["providers"], database=approval["database"])
     return hashlib.sha256(json.dumps(immutable, sort_keys=True).encode()).hexdigest()
 
 
@@ -113,9 +115,9 @@ def admissible(job, ledger, digest):
     return prior == [(0, retry["provider"], digest, 1, retry["dispatch"])]
 
 
-def eligible(job):
-    """Return the verified approval digest or a false value."""
-    if job["approved"] is not True or any(os.environ.get(key) for key in (
+def authorization(job):
+    """Validate the entire current approval independently of consumed attempts."""
+    if job["bot"].casefold() == "ghabs" or job["approved"] is not True or any(os.environ.get(key) for key in (
             "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "ORCA_PAIRING_CODE")):
         return False
     require(re.fullmatch(r"orca_session_id:[a-zA-Z0-9-]+", job["from"]))
@@ -137,6 +139,13 @@ def eligible(job):
                 or not isinstance(proof["account"], str) or not proof["account"].strip()
                 or proof["account"] != proof["observation_account"]):
             return False
+    return approval
+
+
+def eligible(job):
+    approval = authorization(job)
+    if not approval:
+        return False
     digest = binding(job, approval)
     database = STATE_ROOT / "orca" / "starts.sqlite"
     if not database.exists():
@@ -161,17 +170,19 @@ def ready_dispatch(output, job, provider, model):
     dispatch = result["dispatchId"]
     require(re.fullmatch(r"ctx_[a-zA-Z0-9_-]+", dispatch))
     previous = job.get("retry", {}).get("dispatch")
-    require(dispatch != previous and result.get("retryOf", previous) == previous)
-    for details in ("requested", "effective"):
-        launch = result.get("launch", {}).get(details, {})
-        require(launch.get("agent", AGENTS[provider]) == AGENTS[provider]
-                and launch.get("model", model) == model)
+    require(dispatch != previous and result.get("retryOf") == previous)
+    launch = result["launch"]
+    for details in ("effective", "requested"):
+        if details == "requested" and details not in launch:
+            continue
+        require(launch[details]["agent"] == AGENTS[provider] and launch[details]["model"] == model)
     return dispatch
 
 
 def plan(job, now):
-    require(set(job) <= {"role", "bot", "task", "expires", "requires", "routes", "retry",
+    require(set(job) <= {"project", "role", "bot", "task", "expires", "requires", "routes", "retry",
                          "approved", "from", "worktree", "item", "builder_bot", "builder_provider"})
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}", job.get("project", "")))
     require(job["role"] in ("build", "review"))
     require(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", job["bot"]))
     require(re.fullmatch(r"task_[a-zA-Z0-9_-]+", job["task"]))
@@ -219,11 +230,54 @@ def plan(job, now):
     return {"availability": states, "recommendation": selected["provider"] if selected else None}
 
 
+def project_key(project):
+    return "project-" + hashlib.sha256(json.dumps(project.casefold()).encode()).hexdigest()
+
+
+def account_key(provider, alias):
+    return "account-" + hashlib.sha256(json.dumps([provider, alias.casefold()]).encode()).hexdigest()
+
+
+def reserve(root, binding, key):
+    # Exclusive durable tombstone, even on lost acknowledgement or process death.
+    name = root / (key + ".reserved")
+    with os.fdopen(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+        stream.write(binding)
+        stream.flush()
+        os.fsync(stream.fileno())
+    fd = os.open(root, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def launch(job, result):
-    provider = result["recommendation"]
-    digest = eligible(job) if provider else None
-    if not digest:
+    if not result["recommendation"]:
         return STOP
+    directory = STATE_ROOT / "orca"
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return _launch(job, result)
+    except (FileExistsError, FileNotFoundError):
+        return STOP
+    finally:
+        os.close(fd)
+
+
+def _launch(job, result):
+    provider = result["recommendation"]
+    approval = authorization(job)
+    if not approval:
+        return STOP
+    digest = binding(job, approval)
+    # Retry identity omits expiry and retry details. Pin the full authorization separately.
+    approved = json.dumps(approval, sort_keys=True, allow_nan=False)
+
+    def still_authorized():
+        return json.dumps(authorization(job), sort_keys=True, allow_nan=False) == approved
+
     route = next(r for r in job["routes"] if r["provider"] == provider)
     args = ["orca", "orchestration", "worker-start", "--environment", "local",
             "--from", job["from"], "--task", job["task"], "--agent", AGENTS[provider],
@@ -245,10 +299,27 @@ def launch(job, result):
         ledger.execute("BEGIN IMMEDIATE")
         if not admissible(job, ledger, digest):
             return STOP
+        if plan(job, datetime.now(timezone.utc))["recommendation"] != provider or not still_authorized():
+            return STOP
+        project = project_key(job["project"])
+        claim = directory / (project + ".reserved")
+        occupied = os.path.lexists(claim)
+        # Only a verified, settled retry may retain its own original project slot.
+        if occupied and (not retry or claim.is_symlink() or claim.read_text() != digest):
+            return STOP
+        account = account_key(provider, approval["providers"][provider]["account"])
+        if os.path.lexists(directory / (account + ".reserved")):
+            return STOP
+        if not retry:
+            reserve(directory, digest, job["task"])
+        if not occupied:
+            reserve(directory, digest, project)
+        reserve(directory, digest, account)
         key = (job["task"], int(bool(retry)))
         ledger.execute("INSERT INTO starts(task,retry,provider,binding) VALUES(?,?,?,?)",
                        (*key, provider, digest))
-    require(instant(job["expires"]) > datetime.now(timezone.utc))
+    if not still_authorized() or instant(job["expires"]) <= datetime.now(timezone.utc):
+        return STOP
     receipt = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, timeout=90, check=False)
     if receipt.returncode != 0:

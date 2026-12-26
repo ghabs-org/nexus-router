@@ -61,7 +61,7 @@ bypass these gates.
 * Copilot is excluded from this pilot by owner decision of 2026-12-25. Its
   reader was removed, so any route naming it is refused, whatever its quota says.
   This settles the review findings on paid use after an exhausted quota, token
-  billing and the model multiplier. The shared orca_worker launcher is unchanged.
+  billing and the model multiplier. The generic orca_worker launcher refuses Ghabs jobs.
 * Claude Agent SDK 0.3.358 declares claudeCodeVersion 2.1.358, the installed
   CLI. Its types document accountInfo (email, apiProvider, apiKeySource),
   supportedModels (resolvedModel) and get_usage. The usage reply has
@@ -78,7 +78,7 @@ bypass these gates.
   refused. The SDK marks get_usage as experimental. Router's own price list does
   not count anthropic as a flat-rate login, so the shared launcher still refuses
   Claude. The pilot relies on this reader instead of that list.
-* Antigravity CLI 1.6.4 is refused and its reader was removed. The
+* Antigravity requires an independent trusted reader. CLI 1.6.4 is insufficient. The
   [status line](https://antigravity.google/docs/cli/statusline) payload shows the
   plan label and the quota, but not when the quota was fetched. Nothing reports
   whether the account is personal or a Workspace account, where paid use can
@@ -96,10 +96,11 @@ bypass these gates.
 |---|---|---|
 | Codex | ChatGPT sign-in, account, Plus or Pro, allowance left, no credits now, no individual limit | credit_auto_top_up_off |
 | Claude | account, Pro or Max, no API key, fresh allowance left, usage credits off | usage_credits_off, usage_credit_auto_reload_off |
-| Copilot, Antigravity, OpenCode, others | refused | - |
+| Antigravity | trusted personal subscription and direct timed usage required | paid_overage_off, credit_auto_reload_off |
+| Copilot, OpenCode, others | refused | - |
 
 No reader has been run against a real program or account. Providers are tried in the
-approved order. Only a full window moves on to the next one. Missing, unclear or
+fixed order Codex, Antigravity, Claude. Approvals may truncate the list at the end. Only a full window moves on to the next one. Missing, unclear or
 paid evidence stops the pilot and never selects another provider.
 
 Codex can buy credits automatically
@@ -172,31 +173,29 @@ Neither route is available today, and real dispatch stays disabled.
    own Linux user, reached with worker-start --on. The owner approved preparing this
    route on 2026-12-25. See [the server guide](ghabs-pilot-server.md).
 
-src/ghabs_pilot_server.py is the adapter for the second route. It has only been
-tested against a fake orca command. It starts nothing unless its caller passes
-dispatch=True. No code here does that, and no CLI option exists. The approval
-names the server and its saved id. Before each step the adapter checks that this
-id has the name ghabs-pilot, the single address ws://127.0.0.1:6790 and a runtime
-id that differs from the shared server's. That runtime id was saved at pairing and
-does not prove which program answers now. It then runs worker-start --on once,
-with the exact agent and model and with no retry option. A failed, unclear or
-interrupted start uses up the attempt and needs a person.
+Both placements use the same internal supervisor and require an injected
+trusted admission service. No implementation is installed. The adapter can
+prepare arguments but cannot run worker-start on its own. Its only test
+service calls a fake executable. The separate server still requires a saved
+ghabs-pilot entry at ws://127.0.0.1:6790 with a distinct runtime id. Pairing
+metadata alone cannot authenticate a running server.
 
-Limits of the second route:
+The approved job must name a canonical project, an exact
+`identity:wt2:<host>:<instance>` workspace and an explicit item value.
+Use JSON null only for standalone tasks. A positive integer requires server
+id `local` and passes `--environment local --item N`. A saved remote id uses
+`--on` and rejects linked work. Both retain caller, task, run binding, text
+hash and existing workspace. There is no replay, resume or context migration.
 
-* Nobody has run it. Whether the separate user works with Orca is untested, and so
-  is the receipt a remote start returns. The guide lists what that user can still
-  read and reach.
-* It is not atomic. The account, permissions or task could change between the last
-  check and the start. Paid use must therefore be off at the provider itself.
-* The readers have never run against the real programs. The task reader confirms
-  only the task, its run, state and text. Caller, workspace and model are fixed by
-  the start command.
-* --item cannot be combined with --on, so a worker started this way cannot be
-  linked to a bot's item by worker-start.
-* Other bots could still see that server. A saved pairing is listed for everyone
-  using the same Orca pairing store, and they could target it too. It separates
-  accounts, not access, and it is not a Ghabs-only permission boundary.
+The host must supply timed structured subscription evidence for each route
+considered, including exhausted predecessors. See FakeHost.subscription in
+tests/test_ghabs_pilot.py for the exact fields. The host must independently
+verify the account, model, task eligibility, direct quota source, absence of
+API billing, switching and paid extras. Antigravity also requires personal
+account proof. Local usage and all Antigravity usage require a trusted host
+reader. The separate server still uses the pilot reader for Codex and Claude.
+The real Claude reader remains disabled. No status line, plan label, cached
+balance or owner confirmation alone meets these requirements.
 
 ## Supervisor contract and missing host support
 
@@ -221,11 +220,20 @@ including a final check for revocation, altered task, existing dispatch,
 account change or permission change. A nonempty byte string by itself proves
 nothing. Never substitute a caller flag, a local shell script that blindly
 runs worker-start, or a previous health snapshot for this host guarantee.
-No such production host is wired in this branch. The pilot adapter does not meet
-this contract in full, because its last check and its start are separate steps.
+No such production host is wired in this branch. The host must repeat every check inside its start transaction, including
+predecessors, item linkage, real account identity, project occupancy and
+all deadlines. Reject work already attempted through any launch authority.
 
-The supervisor checks the snapshot twice and commits an exclusive fsynced
-per-task reservation before handing that grant back. It checks the full ready
+Use the same private local directory at NEXUS_ROUTER_STATE_ROOT/orca for all
+launches. The supervisor holds an exclusive directory lock through receipt,
+checks the snapshot and all considered readings twice and commits fsynced task,
+project and account reservations before handing the grant back. The generic
+launcher shares the lock, task, project and account reservations. Require one canonical
+alias per provider account across hosts and bots. The trusted host must also
+exclude native starts and alternate aliases. Reconcile old SQLite entries and
+existing workers before rollout. Keep task reservations permanently. Only a
+trusted operator after verified settlement may retire the corresponding
+account and project files under the same lock. No timeout frees them. It checks the full ready
 receipt and effective agent/model. A failure at or after reservation consumes
 the attempt. All exceptions require human reconciliation. Do not retry or
 log raw exceptions, RPC replies, credentials or grants. Retain the same
