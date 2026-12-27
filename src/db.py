@@ -141,7 +141,7 @@ def _ensure_routing_decisions_compat(conn: sqlite3.Connection) -> None:
         "source_type": "TEXT",
         "source_tag": "TEXT",
         "message_text": "TEXT",       # truncated user message for classifier training
-        "classifier_source": "TEXT",  # llm | heuristic | local | explicit | fallback
+        "classifier_source": "TEXT",  # llm | heuristic | local | jev | explicit | fallback | memory
         "selected_cost_score": "REAL",
         "input_tokens": "INTEGER",
         "output_tokens": "INTEGER",
@@ -210,6 +210,8 @@ def _ensure_providers_compat(conn: sqlite3.Connection) -> None:
           auth_status                TEXT DEFAULT 'unknown',
           quota_status               TEXT DEFAULT 'unknown',
           quota_remaining_ratio      REAL,
+          quota_reset_at             TEXT,
+          quota_updated_at           TEXT,
           recent_error_rate          REAL DEFAULT 0,
           rate_limit_risk            REAL DEFAULT 0,
           consecutive_rate_limits    INTEGER DEFAULT 0,
@@ -242,6 +244,8 @@ def _ensure_providers_compat(conn: sqlite3.Connection) -> None:
         "auth_status": "TEXT DEFAULT 'unknown'",
         "quota_status": "TEXT DEFAULT 'unknown'",
         "quota_remaining_ratio": "REAL",
+        "quota_reset_at": "TEXT",
+        "quota_updated_at": "TEXT",
         "recent_error_rate": "REAL DEFAULT 0",
         "rate_limit_risk": "REAL DEFAULT 0",
         "consecutive_rate_limits": "INTEGER DEFAULT 0",
@@ -295,6 +299,8 @@ def _seed_known_providers(conn: sqlite3.Connection) -> None:
           auth_status = COALESCE((SELECT auth FROM provider_health_state phs WHERE phs.provider = providers.provider), auth_status, 'unknown'),
           quota_status = COALESCE((SELECT quota FROM provider_health_state phs WHERE phs.provider = providers.provider), quota_status, 'unknown'),
           quota_remaining_ratio = COALESCE((SELECT quota_remaining_ratio FROM provider_health_state phs WHERE phs.provider = providers.provider), quota_remaining_ratio),
+          quota_reset_at = COALESCE((SELECT quota_reset_at FROM provider_health_state phs WHERE phs.provider = providers.provider), quota_reset_at),
+          quota_updated_at = COALESCE((SELECT quota_updated_at FROM provider_health_state phs WHERE phs.provider = providers.provider), quota_updated_at),
           recent_error_rate = COALESCE((SELECT recent_error_rate FROM provider_health_state phs WHERE phs.provider = providers.provider), recent_error_rate, 0),
           rate_limit_risk = COALESCE((SELECT rate_limit_risk FROM provider_health_state phs WHERE phs.provider = providers.provider), rate_limit_risk, 0),
           consecutive_rate_limits = COALESCE((SELECT consecutive_rate_limits FROM provider_health_state phs WHERE phs.provider = providers.provider), consecutive_rate_limits, 0),
@@ -312,13 +318,14 @@ def _seed_known_providers(conn: sqlite3.Connection) -> None:
         """
         UPDATE providers
         SET health_status = CASE
-          WHEN cooldown_until IS NOT NULL AND cooldown_until > datetime('now') THEN 'cooldown'
+          WHEN cooldown_until IS NOT NULL AND julianday(cooldown_until) > julianday(?) THEN 'cooldown'
           WHEN health_score IS NULL THEN 'unknown'
           WHEN health_score >= 0.80 THEN 'healthy'
           WHEN health_score >= 0.40 THEN 'degraded'
           ELSE 'unhealthy'
         END
-        """
+        """,
+        (now,),
     )
     conn.execute(
         """
@@ -482,10 +489,13 @@ def update_outcome(
     input_tokens: Optional[int] = None,
     output_tokens: Optional[int] = None,
     total_tokens: Optional[int] = None,
+    selected_skipped: bool = False,
 ):
     """
     Record the outcome of a routing decision after the turn completes.
-    Also updates model_stats for the selected model.
+    Also updates model_stats: the model that answered gets the turn's result. After a
+    fallback the selected model counts as failed. It does not count at all when the
+    caller never ran it (``selected_skipped``).
     """
     conn = _connect()
     try:
@@ -532,16 +542,30 @@ def update_outcome(
             ),
         )
 
-        if row:
+        fell_back = bool(fallback_used and fallback_model)
+        if row and not selected_skipped:
             _update_model_stats(
                 conn,
                 model=row["selected_model"],
                 provider=row["selected_provider"],
                 task_type=row["task_type"],
                 routing_score=row["routing_score"],
+                success=success and not fell_back,
+                latency_ms=None if fell_back else latency_ms,  # the turn's time is not this model's
+                fallback_used=fallback_used,
+                user_override=user_override,
+            )
+        # Older plugins send a bare model name, which matches no catalog id.
+        if row and fell_back and "/" in fallback_model:
+            _update_model_stats(
+                conn,
+                model=fallback_model,
+                provider=fallback_model.split("/", 1)[0],
+                task_type=row["task_type"],
+                routing_score=None,
                 success=success,
                 latency_ms=latency_ms,
-                fallback_used=fallback_used,
+                fallback_used=False,
                 user_override=user_override,
             )
 
@@ -673,6 +697,8 @@ def load_model_stats() -> dict[str, dict]:
         stats = {row["model"]: dict(row) for row in rows}
         for model, feedback in _load_feedback_preferences(conn).items():
             stats.setdefault(model, {"model": model})["feedback_preference"] = feedback
+        for model, latency in _load_turn_latency(conn).items():
+            stats.setdefault(model, {"model": model})["turn_latency"] = latency
         return stats
     finally:
         conn.close()
@@ -749,6 +775,48 @@ def log_provider_observation(
         conn.close()
 
 
+TURN_LATENCY_WINDOW = timedelta(days=60)
+# Shorter recorded turns are missing or broken timings, not real replies.
+TURN_LATENCY_MIN_MS = 1000
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _load_turn_latency(conn: sqlite3.Connection) -> dict[str, dict[str, dict[str, Any]]]:
+    """Median recorded turn time per model and task, with that task's median over all models.
+
+    Turn times include tool calls, so they are only compared within one task type.
+    Only successful turns the routed model answered itself count.
+    """
+    since = (datetime.now(timezone.utc) - TURN_LATENCY_WINDOW).isoformat()
+    try:
+        rows = conn.execute(
+            "SELECT selected_model, task_type, latency_ms FROM routing_decisions "
+            "WHERE created_at >= ? AND outcome_success = 1 AND COALESCE(fallback_used, 0) = 0 "
+            "AND latency_ms >= ? AND task_type IS NOT NULL",
+            (since, TURN_LATENCY_MIN_MS),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    by_model: dict[tuple[str, str], list[float]] = {}
+    by_task: dict[str, list[float]] = {}
+    for row in rows:
+        by_model.setdefault((row["selected_model"], row["task_type"]), []).append(float(row["latency_ms"]))
+        by_task.setdefault(row["task_type"], []).append(float(row["latency_ms"]))
+    latency: dict[str, dict[str, dict[str, Any]]] = {}
+    for (model, task), values in by_model.items():
+        latency.setdefault(model, {})[task] = {
+            "median_ms": _median(values),
+            "samples": len(values),
+            "task_median_ms": _median(by_task[task]),
+        }
+    return latency
+
+
 def _load_feedback_preferences(conn: sqlite3.Connection) -> dict[str, dict[str, dict[str, Any]]]:
     try:
         rows = conn.execute(
@@ -759,6 +827,8 @@ def _load_feedback_preferences(conn: sqlite3.Connection) -> dict[str, dict[str, 
               COUNT(*) AS sample_count,
               AVG(
                 CASE rf.model_verdict
+                  -- "Model OK" on a wrong task: the model suits the corrected task.
+                  WHEN 'ok' THEN 0.75
                   WHEN 'good' THEN 1.0
                   WHEN 'neutral' THEN 0.4
                   WHEN 'bad' THEN 0.0
@@ -911,6 +981,12 @@ def replace_benchmark_scores(models: dict[str, dict[str, Any]]) -> None:
         conn.close()
 
 
+def provider_switched_off(control: dict) -> bool:
+    """Whether a providers row is turned off. Every routing path uses this one rule."""
+    status = str(control.get("status") or "enabled").strip().lower()
+    return not control.get("enabled", 1) or status in {"disabled", "maintenance"}
+
+
 def load_providers(providers: Optional[list[str]] = None) -> dict[str, dict[str, Any]]:
     conn = _connect()
     try:
@@ -934,19 +1010,22 @@ def load_providers(providers: Optional[list[str]] = None) -> dict[str, dict[str,
 def upsert_provider_health_state(provider: str, state: dict[str, Any]) -> None:
     conn = _connect()
     try:
+        _ensure_provider_health_state_compat(conn)
         conn.execute(
             """
             INSERT INTO provider_health_state (
-              provider, auth, quota, quota_remaining_ratio,
+              provider, auth, quota, quota_remaining_ratio, quota_reset_at, quota_updated_at,
               recent_error_rate, rate_limit_risk, consecutive_rate_limits,
               rate_limit_cooldown_until, latency_ms_p50, latency_updated_at, last_failure_at,
               last_check_at, health_score
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(provider)
             DO UPDATE SET
               auth=excluded.auth,
               quota=excluded.quota,
               quota_remaining_ratio=excluded.quota_remaining_ratio,
+              quota_reset_at=excluded.quota_reset_at,
+              quota_updated_at=excluded.quota_updated_at,
               recent_error_rate=excluded.recent_error_rate,
               rate_limit_risk=excluded.rate_limit_risk,
               consecutive_rate_limits=excluded.consecutive_rate_limits,
@@ -962,6 +1041,8 @@ def upsert_provider_health_state(provider: str, state: dict[str, Any]) -> None:
                 state.get("auth", "unknown"),
                 state.get("quota", "unknown"),
                 state.get("quota_remaining_ratio"),
+                state.get("quota_reset_at"),
+                state.get("quota_updated_at"),
                 state.get("recent_error_rate", 0.0),
                 state.get("rate_limit_risk", 0.0),
                 state.get("consecutive_rate_limits", 0),
@@ -991,11 +1072,12 @@ def upsert_provider_health_state(provider: str, state: dict[str, Any]) -> None:
             UPDATE providers
             SET
               health_score=?, auth_status=?, quota_status=?, quota_remaining_ratio=?,
+              quota_reset_at=?, quota_updated_at=?,
               recent_error_rate=?, rate_limit_risk=?, consecutive_rate_limits=?,
               cooldown_until=?, latency_ms_p50=?, latency_updated_at=?,
               last_failure_at=?, last_check_at=?, updated_at=?,
               health_status = CASE
-                WHEN ? IS NOT NULL AND ? > datetime('now') THEN 'cooldown'
+                WHEN ? IS NOT NULL AND julianday(?) > julianday(?) THEN 'cooldown'
                 WHEN ? IS NULL THEN 'unknown'
                 WHEN ? >= 0.80 THEN 'healthy'
                 WHEN ? >= 0.40 THEN 'degraded'
@@ -1005,10 +1087,11 @@ def upsert_provider_health_state(provider: str, state: dict[str, Any]) -> None:
             """,
             (
                 state.get("health_score", 1.0), state.get("auth", "unknown"), state.get("quota", "unknown"),
-                state.get("quota_remaining_ratio"), state.get("recent_error_rate", 0.0), state.get("rate_limit_risk", 0.0),
+                state.get("quota_remaining_ratio"), state.get("quota_reset_at"), state.get("quota_updated_at"),
+                state.get("recent_error_rate", 0.0), state.get("rate_limit_risk", 0.0),
                 state.get("consecutive_rate_limits", 0), state.get("rate_limit_cooldown_until"), state.get("latency_ms_p50"),
                 state.get("latency_updated_at"), state.get("last_failure_at"), state.get("last_check_at"), now,
-                state.get("rate_limit_cooldown_until"), state.get("rate_limit_cooldown_until"),
+                state.get("rate_limit_cooldown_until"), state.get("rate_limit_cooldown_until"), now,
                 state.get("health_score"), state.get("health_score", 1.0), state.get("health_score", 1.0), provider,
             ),
         )
@@ -1023,6 +1106,8 @@ def _ensure_provider_health_state_compat(conn: sqlite3.Connection) -> None:
         return
     expected = {
         "latency_updated_at": "TEXT",
+        "quota_reset_at": "TEXT",
+        "quota_updated_at": "TEXT",
     }
     for column, column_type in expected.items():
         if column not in columns:
@@ -1186,18 +1271,116 @@ def load_recent_decisions(
         conn.close()
 
 
+# The model a turn's outcome and cost belong to. Older plugins send a bare fallback name.
+MODEL_THAT_RAN = ("CASE WHEN fallback_used = 1 AND fallback_model LIKE '%/%' "
+                  "THEN fallback_model ELSE selected_model END")
+
+
 def load_cost_24h() -> dict[str, float]:
-    """Estimated spend per selected model over the last 24 hours."""
+    """Estimated spend over the last 24 hours, by the model that ran."""
     since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     conn = _connect()
     try:
         rows = conn.execute(
-            "SELECT selected_model, SUM(estimated_cost_usd) AS usd FROM routing_decisions "
-            "WHERE created_at >= ? AND estimated_cost_usd IS NOT NULL GROUP BY selected_model",
+            f"SELECT {MODEL_THAT_RAN} AS model, SUM(estimated_cost_usd) AS usd FROM routing_decisions "
+            "WHERE created_at >= ? AND estimated_cost_usd IS NOT NULL GROUP BY 1",
             (since,),
         ).fetchall()
-        return {row["selected_model"]: round(row["usd"] or 0.0, 6) for row in rows}
+        return {row["model"]: round(row["usd"] or 0.0, 6) for row in rows}
     except sqlite3.OperationalError:
         return {}
     finally:
         conn.close()
+
+
+# ── OpenClaw plugin observations ──────────────────────────────────────────────
+
+PLUGIN_EVENT_RETENTION = timedelta(days=14)
+
+
+def record_plugin_event(kind: str, ok: bool, channel: Optional[str] = None, detail: Optional[str] = None) -> None:
+    """Store one OpenClaw plugin observation (never message text) and prune old ones."""
+    now = datetime.now(timezone.utc)
+    conn = _connect()
+    try:
+        conn.execute(
+            "INSERT INTO plugin_events (created_at, kind, ok, channel, detail) VALUES (?,?,?,?,?)",
+            (now.isoformat(), kind, int(bool(ok)), channel, detail),
+        )
+        conn.execute(
+            "DELETE FROM plugin_events WHERE created_at < ?",
+            ((now - PLUGIN_EVENT_RETENTION).isoformat(),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_plugin_events(since: datetime) -> list[dict[str, Any]]:
+    """Plugin observations since ``since``, newest first."""
+    conn = _connect()
+    try:
+        return [
+            dict(row)
+            for row in conn.execute(
+                "SELECT created_at, kind, ok, channel, detail FROM plugin_events "
+                "WHERE created_at >= ? ORDER BY created_at DESC, id DESC",
+                (since.isoformat(),),
+            )
+        ]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+
+
+# ── Correction memory examples ────────────────────────────────────────────────
+
+def load_labeled_feedback(limit: int = 2000) -> list[dict[str, Any]]:
+    """Newest feedback that names a task, with the message it was given on.
+
+    The task is the decision's own for ``correct`` and ``corrected_task`` for
+    ``wrong``; ``wrong`` without a corrected task names none and is left out. Only
+    the latest feedback per decision counts, and test/verification surfaces are skipped.
+    """
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            """
+            WITH latest AS (
+                SELECT id, created_at, decision_id, verdict, corrected_task, source_surface,
+                       ROW_NUMBER() OVER (PARTITION BY decision_id ORDER BY created_at DESC, id DESC) AS rn
+                FROM route_feedback
+            )
+            SELECT f.id AS feedback_id, f.created_at, f.verdict, f.corrected_task,
+                   d.task_type, d.message_text
+            FROM latest f JOIN routing_decisions d ON d.id = f.decision_id
+            WHERE f.rn = 1
+              AND d.message_text IS NOT NULL AND TRIM(d.message_text) != ''
+              AND COALESCE(f.source_surface, '') NOT IN ('test', 'verification')
+            ORDER BY f.created_at DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+    examples = []
+    for row in rows:
+        verdict = str(row["verdict"] or "").strip().lower()
+        corrected = str(row["corrected_task"] or "").strip()
+        task = row["task_type"] if verdict == "correct" else corrected
+        if not task:
+            continue
+        examples.append({
+            "feedback_id": row["feedback_id"],
+            "created_at": row["created_at"],
+            "task_type": task,
+            # A "wrong" verdict means the user picked this task from the menu
+            # themselves; "correct" only confirms the router's own pick.
+            "user_picked": verdict == "wrong",
+            "message_text": row["message_text"],
+        })
+    return examples

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -156,6 +157,39 @@ def test_route_prefers_local_classifier_when_available(monkeypatch):
     assert body["classifier_source"] == "local"
     assert body["classifier_provider"] == "local"
     assert body["classifier_debug"]["local_confidence"] == 0.91
+
+
+def test_the_installed_tokenizer_works_with_the_classifier(tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    words = tokenizers.models.WordLevel({"fix": 0, "bug": 1, "[UNK]": 2}, unk_token="[UNK]")
+    tokenizers.Tokenizer(words).save(str(tmp_path / "tokenizer.json"))
+    classifier = LocalRouteClassifier(tmp_path)
+    classifier._tokenizer = tokenizers.Tokenizer.from_file(str(tmp_path / "tokenizer.json"))
+    classifier._session = SimpleNamespace(get_inputs=lambda: [], run=lambda *_: [[[9.0, 0.0]]])
+    assert classifier.classify("fix bug", PreSignals()).confidence > 0.9
+
+
+def test_a_failing_local_classifier_does_not_fail_the_route(monkeypatch):
+    from src.types import ClassifierOutput
+
+    classifier = LocalRouteClassifier()
+    classifier._tokenizer = classifier._session = object()  # loaded, but neither has the methods used
+    monkeypatch.setattr("src.local_classifier._LOCAL_CLASSIFIER", classifier)
+    monkeypatch.setattr("src.server.heuristic_classify", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("src.server.classify_with_jev", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        "src.server.classify_with_model",
+        lambda **_kwargs: ClassifierOutput(task_type="reasoning", complexity="medium", confidence=0.82),
+    )
+
+    status, body = _MockHandler().call_route({
+        "message": "Compare these two architectures for throughput and operational risk.",
+        "use_llm_classifier": True,
+        "conversation_context": "We were discussing event-driven systems.",
+    })
+    assert status == 200, body
+    assert body["classifier_source"] == "llm"
+    assert "AttributeError" in body["classifier_debug"]["local_unavailable"]
 
 
 def test_route_falls_back_to_llm_when_local_unavailable(monkeypatch):

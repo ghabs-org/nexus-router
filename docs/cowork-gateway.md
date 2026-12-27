@@ -100,7 +100,9 @@ Profiles list ordered fallbacks. Every attempt checks existing SQLite provider
 controls, health, and model cooldowns. A model 404 can select the next target.
 Provider-wide authentication, quota, or cooldown blocks all models on that same
 provider. Having two Vertex models is not redundancy for a Vertex outage.
-No retry occurs after response headers are committed. Signed/redacted thinking
+No retry occurs after response headers are committed. A top-level
+`request_deadline_seconds` limits the total time to the first answer bytes over all
+attempts ([details](shared-infrastructure.md#request-deadline)); it is off by default. Signed/redacted thinking
 history is accepted only with an existing task pin and cannot fail over to a
 different model. Do not strip signatures to force a cheaper model.
 

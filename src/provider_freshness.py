@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from .db import provider_switched_off
 from .paths import STATE_ROOT
 
 FRESHNESS_STATE_PATH = STATE_ROOT / "reports" / "provider-freshness-state.json"
@@ -24,9 +25,7 @@ def _now_dt() -> datetime:
 
 
 def _is_freshness_candidate(provider_row: dict[str, Any], health_row: dict[str, Any]) -> tuple[bool, str | None]:
-    enabled = bool(provider_row.get("enabled", 1))
-    status = str(provider_row.get("status") or "enabled").strip().lower()
-    if not enabled or status in {"disabled", "maintenance"}:
+    if provider_switched_off(provider_row):
         return False, "provider_disabled"
 
     auth = str((health_row.get("auth") or provider_row.get("auth_status") or "unknown")).strip().lower()

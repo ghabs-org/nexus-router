@@ -70,3 +70,74 @@ def test_truncated_stream_is_not_success():
         return [chunk async for chunk in convert_stream(response, "messages", "small")]
     with pytest.raises(UnsupportedConversion, match="finish_reason"):
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("body", [
+    [],
+    "bad",
+    {},
+    {"choices": []},
+    {"choices": "nope"},
+    {"choices": [{}]},
+    {"choices": [{"message": None}]},
+    {"choices": [{"message": "bad"}]},
+    {"choices": [{"message": {"content": ["not", "str"]}}]},
+    {"choices": [{"message": {"content": None, "tool_calls": "bad"}}]},
+    {"choices": [{"message": {"content": None, "tool_calls": [{"id": "c", "function": {"name": "s", "arguments": "{bad"}}]}}]},
+    {"usage": "bad", "choices": [{"message": {"content": "ok"}}]},
+])
+def test_convert_response_rejects_malformed_chat_payload(body):
+    with pytest.raises(UnsupportedConversion):
+        convert_response(body, "messages", "small")
+
+
+@pytest.mark.parametrize("body", [
+    {},
+    {"content": "not-a-list"},
+    {"content": [None]},
+    {"content": [{"type": "text", "text": 123}]},
+    {"content": [{"type": "tool_use", "id": "c", "name": "s"}]},
+])
+def test_convert_response_rejects_malformed_messages_payload(body):
+    with pytest.raises(UnsupportedConversion):
+        convert_response(body, "chat", "small")
+
+
+def test_convert_response_preserves_tool_only_and_explicit_errors():
+    tool_only = {
+        "id": "chat-1",
+        "choices": [{
+            "message": {
+                "content": None,
+                "tool_calls": [{"id": "c1", "function": {"name": "ping", "arguments": '{"n":1}'}}],
+            },
+            "finish_reason": "tool_calls",
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+    }
+    messages = convert_response(tool_only, "messages", "small")
+    assert messages["content"] == [{"type": "tool_use", "id": "c1", "name": "ping", "input": {"n": 1}}]
+    assert messages["stop_reason"] == "tool_use"
+    chat = convert_response(messages, "chat", "small")
+    assert chat["choices"][0]["message"]["tool_calls"][0]["id"] == "c1"
+    assert chat["choices"][0]["finish_reason"] == "tool_calls"
+
+    err = {"error": {"type": "api_error", "message": "boom"}}
+    assert convert_response(err, "messages", "small") == {"type": "error", "error": err["error"]}
+    assert convert_response(err, "chat", "small") == {"error": err["error"]}
+
+
+@pytest.mark.parametrize("line", [
+    'data: []\n\n',
+    'data: {"choices":"bad"}\n\n',
+    'data: {"choices":[null]}\n\n',
+    'data: {"choices":[{"delta":"bad"}]}\n\n',
+    'data: {"choices":[{"delta":{"tool_calls":"bad"}}]}\n\n',
+    'data: {"usage":"bad","choices":[]}\n\n',
+])
+def test_convert_stream_rejects_malformed_sse_payload(line):
+    async def run():
+        response = httpx.Response(200, content=line)
+        return [chunk async for chunk in convert_stream(response, "messages", "small")]
+    with pytest.raises(UnsupportedConversion):
+        asyncio.run(run())

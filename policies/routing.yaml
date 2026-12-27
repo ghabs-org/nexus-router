@@ -13,6 +13,9 @@ cli_proxy:
   pin_ttl_seconds: 86400
   connect_timeout_seconds: 5
   read_timeout_seconds: 300
+  # Limit from arrival to the first answer bytes, over all attempts; streams that have
+  # started are never cut. 0 = off. See docs/shared-infrastructure.md.
+  request_deadline_seconds: 0
   providers:
     anthropic:
       base_url: https://api.anthropic.com
@@ -29,132 +32,47 @@ cli_proxy:
     local:
       base_url: http://127.0.0.1:11434/v1
       protocols: [chat]
-    # Subscription backend: llm-cli-proxy (../llm-cli-proxy) runs claude/codex/agy/
-    # copilot/opencode on this machine's logins and serves Chat Completions on :8811.
-    # Keyless on purpose. Fail-closed until you add an enabled `subscription` row to
-    # the providers table. Targets: subscription:cc:sonnet, subscription:codex:gpt-6.1-sol ...
-    # Limits: chat only, so Messages traffic with images/thinking cannot use it (mostly
-    # housekeeping/worker and Codex chat); its streaming is simulated (keepalives, then
-    # the whole answer); tools are emulated in the prompt; a usage limit hit after the
-    # keepalive commit cannot fail over.
-    # subscription:
-    #   base_url: http://127.0.0.1:8811/v1
-    #   protocols: [chat]
+    # Private host socket, mounted read-only in the router container.
+    subscription:
+      base_url: http://llm-cli-proxy.invalid/v1
+      unix_socket: /run/llm-cli-proxy/chat.sock
+      api_key_env: LLM_CLI_PROXY_KEY
+      protocols: [chat]
   # static: always the configured order. learned: for new (unpinned) sessions, a later
   # target moves ahead when its health x 24h success (latency-penalized) beats an
   # earlier one by learned_margin. Pins and native-protocol preference still win.
   ordering: static
   learned_margin: 0.15
   routes:
-    STATELESS_HOUSEKEEPING: ["local:qwen3:8b", "nvidia:google/gemma-4-31b-it", "openai-codex:gpt-6-luna"]
-    SUBAGENT_WORKER: ["local:qwen3:8b", "nvidia:google/gemma-4-31b-it", "openai-codex:gpt-6-luna"]
-    MAIN_PLANNING: ["anthropic:claude-opus-5-5", "openai-codex:gpt-6-astra"]
-    MAIN_EXECUTION: ["anthropic:claude-opus-5-5", "openai-codex:gpt-6.1-sol"]
+    STATELESS_HOUSEKEEPING: ["local:qwen3:8b", "nvidia:google/gemma-4-31b-it", "openai-codex:gpt-6-luna", "subscription:cc:sonnet", "subscription:agy:gem-4-neon-low"]
+    SUBAGENT_WORKER: ["local:qwen3:8b", "nvidia:google/gemma-4-31b-it", "openai-codex:gpt-6-luna", "subscription:cc:sonnet", "subscription:agy:gem-4-neon-low"]
+    MAIN_PLANNING: ["anthropic:claude-opus-5-5", "openai-codex:gpt-6.3-astra", "subscription:cc:sonnet", "subscription:agy:gem-4-neon-low"]
+    MAIN_EXECUTION: ["anthropic:claude-opus-5-5", "openai-codex:gpt-6.2-sol", "subscription:cc:sonnet", "subscription:agy:gem-4-neon-low"]
 
+# Benchmark-backed tasks (coding, code_review, reasoning, summarization,
+# long_context, vision, general_chat) rank automatically from live benchmarks
+# in src/scorer.py; only tasks without published benchmark dimensions need
+# static candidate lists here.
 routing:
-
-  coding:
-    description: "Code generation, implementation, bug fixing, refactoring"
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6-astra
-        priority: 2
-      - model: openai/gpt-6.1-sol
-        priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 4
-
-  code_review:
-    description: "Code review, diff analysis, PR audit, quality feedback"
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6-astra
-        priority: 2
-      - model: openai/gpt-6.1-sol
-        priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 4
-
-  reasoning:
-    description: "Planning, strategy, comparison, decision-making, architecture"
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6-astra
-        priority: 2
-      - model: openai/gpt-6.1-sol
-        priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 4
-
-  summarization:
-    description: "Summarize, extract, distill, TL;DR, synthesis of large content"
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6.1-sol
-        priority: 2
-      - model: openai/gpt-6-luna
-        priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 4
 
   fast_utility:
     description: "Quick lookups, simple rewrites, short answers, minor edits"
     candidates:
       - model: openai/gpt-6-luna
         priority: 1
+      - model: nvidia/z-ai/glm-5.3-flash
+        priority: 2
       - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 2
-      - model: nvidia/google/gemma-4-31b-it
         priority: 3
-
-  long_context:
-    description: "Large documents, many files, long transcripts, multi-section analysis"
-    min_context: 200000
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6.1-sol
-        priority: 2
-      - model: openai/gpt-6-astra
-        priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
-        priority: 4
-
-  vision:
-    description: "Image understanding, screenshots, diagrams, photos"
-    requires_vision: true
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6-astra
-        priority: 2
-      - model: openai/gpt-6.1-sol
-        priority: 3
-      - model: nvidia/google/gemma-4-31b-it
-        priority: 4
-
-  general_chat:
-    description: "Conversational, general questions, advice, non-specialized tasks"
-    candidates:
-      - model: anthropic/claude-opus-5-5
-        priority: 1
-      - model: openai/gpt-6.1-sol
-        priority: 2
-      - model: openai/gpt-6-luna
-        priority: 3
-      - model: nvidia/nemotron-3-ultra-550b-a55b
+      - model: google-antigravity/gemini-4-carbon-low
         priority: 4
 
   eco:
     description: "Environmentally friendly, efficient, small-footprint models"
     candidates:
-      - model: nvidia/nemotron-3-ultra-550b-a55b
+      - model: nvidia/moonshotai/kimi-k3.1-pro
         priority: 1
-      - model: nvidia/google/gemma-4-31b-it
+      - model: nvidia/z-ai/glm-5.3-flash
         priority: 2
       - model: openai/gpt-6-luna
         priority: 3
@@ -163,13 +81,27 @@ scoring:
   confidence_gate:
     min_confidence: 0.65
 
+  # Opt-in subscription and quota-aware ranking (Phase 2). Keep off until evaluated.
+  quota_awareness:
+    enabled: false
+
+  # A lighter model for short, plain messages; on since 2026-12-23. See docs/light-turns.md.
+  light_turns:
+    enabled: true
+    max_chars: 40
+    peer_max_chars: {lampo: 250}  # its hourly check is 234 characters
+    models: [openai/gpt-6.2-sol]
+
   fitted_weights:
     enabled: true
     min_samples_per_task: 40
     artifact_path: ~/.local/state/nexus-router/artifacts/scorer/fitted_weights.active.json
 
+  # Off since 2026-11-24: at this volume (~40 routed turns a month) exploration
+  # learned almost nothing (2 explored picks since August) and each one replaced
+  # the top-scoring model on a real turn (e.g. nemotron-ultra over gpt-6-luna).
   exploration:
-    enabled: true
+    enabled: false
     strategy: thompson
     epsilon: 0.03
     top_k: 3
@@ -184,6 +116,12 @@ cooldowns:
   failures: 3
   window_seconds: 60
   cooldown_seconds: 300
+  # Advisory turns only: this many failures in a row, over any time and all task
+  # types, block the model for an hour; each failed retry doubles it, up to a day.
+  # A success clears it. 0 turns it off.
+  repeat_failures: 5
+  repeat_block_seconds: 3600
+  repeat_block_max_seconds: 86400
 
 # A/B policy experiment (advisory /route only). The second variant gets `split` of
 # experiment keys (the plugin sends its conversation key); each variant deep-merges

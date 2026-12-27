@@ -3,6 +3,7 @@
 import threading
 import time
 from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -69,6 +70,73 @@ def test_dry_run_scores_without_writing(http):
     assert "dry_run" in data["explain"]["rules_triggered"]
     assert decision_count() == 0
     assert route(http, dry_run="yes").status_code == 400
+
+
+def test_slow_jev_still_persists_a_route_for_feedback(http, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    local = SimpleNamespace(
+        classifier=ClassifierOutput(task_type="general_chat", confidence=0.41),
+        confidence=0.41,
+        margin=0.05,
+        top2=[],
+        artifact_dir=None,
+    )
+    monkeypatch.setattr(server, "classify_with_local_model", lambda *args, **kwargs: local)
+
+    def slow_jev(*args, **kwargs):
+        started.set()
+        release.wait(timeout=5)
+        finished.set()
+
+    def unexpected_llm(**kwargs):
+        pytest.fail("The hosted classifiers must share the same deadline")
+
+    monkeypatch.setattr(server, "classify_with_jev", slow_jev)
+    monkeypatch.setattr(server, "classify_with_model", unexpected_llm)
+    try:
+        response = route(
+            http,
+            classifier=None,
+            message="Summarize the example from the previous message in three bullets.",
+            conversation_context="A fictional itinerary has three stops.",
+            use_llm_classifier=True,
+            classifier_budget_ms=500,
+        )
+        assert started.is_set()
+        assert response.status_code == 200, response.text
+        assert response.json()["classifier_source"] == "local"
+        assert response.json()["decision_id"]
+        assert decision_count() == 1
+        assert not finished.is_set()
+    finally:
+        release.set()
+
+
+def test_classifier_budget_rejects_non_integer_values(http):
+    assert route(http, classifier_budget_ms=True).status_code == 400
+
+
+def test_cold_local_classifier_does_not_block_a_route(http, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def cold_classifier(*args, **kwargs):
+        started.set()
+        release.wait(timeout=5)
+        finished.set()
+
+    monkeypatch.setattr(server, "classify_with_local_model", cold_classifier)
+    try:
+        response = route(http, classifier=None, classifier_budget_ms=500)
+        assert started.is_set()
+        assert response.status_code == 200, response.text
+        assert response.json()["decision_id"]
+        assert not finished.is_set()
+    finally:
+        release.set()
 
 
 def test_dry_run_never_explores(router):
@@ -182,7 +250,9 @@ def test_pricing_long_context_tier_and_shipped_table(monkeypatch):
     # Haiku 5.5: prompts over 100K pay the higher rate for the whole request.
     assert pricing.estimate("anthropic/claude-haiku-5-5", "anthropic", 100_000, 0) == (0.01, "tariff")
     assert pricing.estimate("anthropic/claude-haiku-5-5", "anthropic", 100_001, 0) == (round(100_001 * 0.5 / 1e6, 8), "tariff")
-    assert pricing.estimate("openai/gpt-6.1-sol", "openai", 300_000, 1_000) == (round((300_000 * 4 + 1_000 * 15) / 1e6, 8), "tariff")
+    # Without the ChatGPT login, the same turn has a price per call.
+    assert pricing.estimate("openai/gpt-6.1-sol", None, 300_000, 1_000) == (round((300_000 * 4 + 1_000 * 15) / 1e6, 8), "tariff")
+    assert pricing.estimate("openai/gpt-6.1-sol", "openai", 300_000, 1_000) == (0.0, "subscription")
     assert pricing.estimate("openai-codex/gpt-6.1-sol", "openai-codex", 300_000, 1_000) == (0.0, "subscription")
 
 

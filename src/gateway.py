@@ -12,13 +12,14 @@ from urllib.parse import urlparse, parse_qs
 
 import yaml
 
-from . import db
+from . import db, escalation as escalation_signals
 from .cli_adapters import UnsupportedConversion
 from .cli_proxy import BACKGROUND, CliProxy, UsageTap
+from .deadline import DeadlineExceeded
 from .gateway_auth import GatewayAuth
 from .gateway_policy import GatewayPolicy, PolicyError
 from .gateway_state import GatewayState
-from .http_helpers import json_response
+from .http_helpers import asset_response, json_response
 from .vertex import VertexCredentials, prepare as prepare_vertex
 
 LOG = logging.getLogger("nexus.gateway")
@@ -46,6 +47,7 @@ class GatewayProxy(CliProxy):
         self.policies = {"messages": self.policy}
         for wire, profiles in config.get("protocol_profiles", {}).items():
             self.policies[wire] = GatewayPolicy({**config, "profiles": profiles})
+        self.escalation = escalation_signals.resolve_config(config.get("escalation_signals"), "escalation_signals")
         self.state = GatewayState(config)
         self.credentials = VertexCredentials()
         targets = list(self.policy.targets)
@@ -96,7 +98,14 @@ class GatewayProxy(CliProxy):
         else:
             from .gateway_economics import order
             result = order(result, body, policy, wire, pin is not None)
-        result = replace(result, explanation={**result.explanation, "wire":wire})
+        # A pin carries its explanation forward; a suggestion belongs to one turn only.
+        explanation = {k: v for k, v in result.explanation.items() if k != "escalation_suggested"}
+        if self.escalation["enabled"] and pin and not ticket and result.profile in {"utility", "standard"}:
+            # Advice only. Changing profile still takes the caller's explicit, bounded ticket.
+            suggested = escalation_signals.read(request_body).reason(self.escalation)
+            if suggested:
+                explanation["escalation_suggested"] = suggested
+        result = replace(result, explanation={**explanation, "wire":wire})
         for choice in result.choices:
             target = policy.targets[choice["target"]]
             if wire not in self.providers[target.provider].get("protocols", []):
@@ -107,6 +116,7 @@ class GatewayProxy(CliProxy):
     def handle(self, handler, body, path):
         admitted = False
         reservation = None
+        deadline = self._deadline()
         try:
             self._validate(body)
             wire = {"/v1/messages": "messages", "/v1/responses": "responses", "/v1/chat/completions": "chat"}[path]
@@ -115,7 +125,7 @@ class GatewayProxy(CliProxy):
             guard = self.session_locks[int(session[:8], 16) % len(self.session_locks)]
             # Resolve both model and effort inside the same lock as forwarding.
             # Concurrent first requests cannot commit different task profiles.
-            with guard:
+            with deadline.holding(guard):
                 classification = self.classification(body, dict(handler.headers), handler.principal, wire)
                 from .gateway_budget import BudgetLedger
                 if BudgetLedger().reserve(classification, handler.limits, self.config, normalized):
@@ -126,7 +136,9 @@ class GatewayProxy(CliProxy):
                 if ticket and not classification.explanation.get("pin_reused"):
                     from .gateway_escalation import Escalations
                     Escalations().claim(ticket,handler.principal,classification.session)
-                asyncio.run(self._forward(handler, body, path, classification))
+                asyncio.run(self._forward(handler, body, path, classification, deadline))
+        except DeadlineExceeded:
+            error_response(handler, 504, "An earlier request of this session is still running")
         except (PolicyError, ValueError, TypeError, AttributeError) as exc:
             if not handler.committed:
                 error_response(handler, getattr(exc, "status", 400), str(exc))
@@ -210,8 +222,11 @@ class GatewayProxy(CliProxy):
 
     def _extra_headers(self, classification, target):
         choice = next(c for c in classification.choices if c["target"] == target.label)
-        return {"X-Nexus-Request-ID": classification.request_id, "X-Nexus-Profile": classification.profile, "X-Nexus-Effort": choice.get("effort", "model-default"),
-                "X-Nexus-Routing-Source": classification.explanation.get("source", "unknown")}
+        headers = {"X-Nexus-Request-ID": classification.request_id, "X-Nexus-Profile": classification.profile, "X-Nexus-Effort": choice.get("effort", "model-default"),
+                   "X-Nexus-Routing-Source": classification.explanation.get("source", "unknown")}
+        if classification.explanation.get("escalation_suggested"):
+            headers["X-Nexus-Escalation-Suggested"] = classification.explanation["escalation_suggested"]
+        return headers
 
     def _record_turn(self, classification, target, pinned, errors, status=None, latency_ms=None, usage=None, converted=False):
         self.state.record(classification, target, status, latency_ms, usage)
@@ -229,7 +244,7 @@ class GatewayProxy(CliProxy):
 def error_response(handler, status, message):
     kind = {400: "invalid_request_error", 401: "authentication_error", 402: "billing_error",
             403: "permission_error", 404: "not_found_error", 409: "invalid_request_error",
-            413: "request_too_large", 429: "rate_limit_error", 503: "overloaded_error"}.get(status, "api_error")
+            413: "request_too_large", 429: "rate_limit_error", 503: "overloaded_error", 504: "timeout_error"}.get(status, "api_error")
     json_response(handler, status, {"type": "error", "error": {"type": kind, "message": message}})
 
 
@@ -260,17 +275,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             json_response(self, 200, {"status": "ok", "service": "nexus-router-gateway"})
             return
         if path in {"/dashboard", "/dashboard.js", "/dashboard.css"}:
-            from importlib.resources import files
             names={"/dashboard":("gateway_dashboard.html","text/html"),"/dashboard.js":("gateway_dashboard.js","text/javascript"),"/dashboard.css":("gateway_dashboard.css","text/css")}
-            name,mime=names[path]
-            content=files(__package__).joinpath(name).read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type",mime+"; charset=utf-8")
-            self.send_header("Content-Length",str(len(content)))
-            self.send_header("Cache-Control","no-store")
-            self.send_header("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-            self.send_header("X-Content-Type-Options","nosniff")
-            self.end_headers(); self.wfile.write(content)
+            asset_response(self, *names[path])
             return
         if not self.authenticate():
             return

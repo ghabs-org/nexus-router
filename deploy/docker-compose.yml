@@ -1,14 +1,21 @@
 services:
   nexus-router:
+    cpu_shares: 10240 # go before tests and builds when the processor is busy (default 1024)
     build:
       context: ..
       dockerfile: Dockerfile
     image: nexus-router:latest
     container_name: nexus-router-1
     restart: unless-stopped
+    # Almost no swap (1 MB). A swapped-out classifier took 43 s to answer after an idle
+    # period; callers wait 3 s. Equal limits would forbid swap only until the next
+    # `systemctl daemon-reload`: Docker does not pass a swap limit of 0 on to systemd.
+    mem_limit: 1600m
+    memswap_limit: 1601m
     ports:
       - "127.0.0.1:7771:7771"
     volumes:
+      - /home/ubuntu/.local/state/llm-cli-proxy:/run/llm-cli-proxy:ro
       - ../catalog:/app/catalog
       - ../policies:/app/policies
       - ../artifacts:/app/artifacts
@@ -18,6 +25,7 @@ services:
       - /home/ubuntu/.local/state/nexus-router/artifacts:/app/artifacts
     environment:
       - PYTHONUNBUFFERED=1
+      - LLM_CLI_PROXY_KEY=${LLM_CLI_PROXY_KEY:-}
       - NEXUS_ROUTER_HOST=0.0.0.0
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}

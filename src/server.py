@@ -14,6 +14,7 @@ Endpoints:
   GET  /route-mode    → saved route-mode preference
   POST /probe         → probe all provider auth status
   POST /feedback      → record routing feedback
+  POST /plugin-events → OpenClaw plugin observations (no message text) for /diagnostics
   POST /route-mode    → save route-mode preference
   POST /v1/messages | /v1/chat/completions | /v1/responses → CLI wire proxy
   POST /v1/messages/count_tokens, GET /v1/models, GET /v1/nexus/cli-status
@@ -26,10 +27,13 @@ import argparse
 import hmac
 import json
 import os
+import re
 import threading
+import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable, TypeVar
 from urllib.parse import urlparse
 
 from .router import Router
@@ -53,10 +57,41 @@ try:
 except Exception:  # pragma: no cover - never optional in practice (stdlib only)
     def classify_with_jev(*args, **kwargs):
         return None
+from . import dashboard
 from .health import load_provider_health
+from .http_helpers import asset_response
 from .health_updater import probe_all_providers, observe_turn_outcome
-from . import cooldowns
-from .db import ensure_schema, update_outcome, load_model_stats, record_feedback, set_route_mode_preference, get_route_mode_preference, load_decision_info
+from . import cooldowns, correction_memory
+from .db import ensure_schema, update_outcome, load_model_stats, record_feedback, record_plugin_event, set_route_mode_preference, get_route_mode_preference, load_decision_info
+
+
+_ClassifierResult = TypeVar("_ClassifierResult")
+_CLASSIFIER_WORKERS = 4
+_classifier_pool = ThreadPoolExecutor(max_workers=_CLASSIFIER_WORKERS)
+_classifier_slots = threading.BoundedSemaphore(_CLASSIFIER_WORKERS)
+
+
+def _classify_before(
+    deadline: float | None,
+    classify: Callable[[], _ClassifierResult | None],
+) -> _ClassifierResult | None:
+    if deadline is None:
+        return classify()
+    if deadline <= time.monotonic() or not _classifier_slots.acquire(blocking=False):
+        return None
+
+    try:
+        result = _classifier_pool.submit(classify)
+    except Exception:
+        _classifier_slots.release()
+        raise
+    # Keep the slot occupied until the classifier finishes, even when the caller leaves.
+    result.add_done_callback(lambda _: _classifier_slots.release())
+    try:
+        return result.result(timeout=max(0.0, deadline - time.monotonic()))
+    except TimeoutError:
+        result.cancel()
+        return None
 
 
 def _is_tiny_prompt(message: str) -> bool:
@@ -153,6 +188,11 @@ DEFAULT_LOW_SIGNAL_GUARDRAIL_MIN_CONFIDENCE = float(
     os.environ.get("NEXUS_ROUTER_LOW_SIGNAL_GUARDRAIL_MIN_CONFIDENCE", "0.45")
 )
 
+PLUGIN_EVENT_KINDS = {"message", "card", "route"}
+PLUGIN_EVENT_CODE = re.compile(r"[a-z0-9_.:-]{1,64}")
+# Explicit modes force their own task, and attachments bring needs the text cannot show.
+CORRECTION_MEMORY_ROUTE_MODES = {"auto", "balanced", "off"}
+
 # Lazy-init router
 _router: Router | None = None
 _cli_proxy = None
@@ -194,20 +234,26 @@ def _valid_catalog(items) -> bool:
     return True
 
 
-def _observe_model_outcome(decision_id: str, success: bool) -> None:
-    """Feed the per-model circuit breaker from an advisory outcome."""
+def _observe_model_outcome(decision_id: str, success: bool, selected_skipped: bool = False) -> None:
+    """Feed the per-model circuit breaker from an advisory outcome.
+
+    ``selected_skipped``: the caller never ran the router's pick, so it earns no verdict.
+    """
     info = load_decision_info(decision_id)
     if not info or not info.get("selected_model"):
         return
     explain = info.get("explain") if isinstance(info.get("explain"), dict) else {}
     scope = (explain.get("classifier") or {}).get("effective_task_type") or info.get("task_type") or "general_chat"
     if info.get("fallback_used") and info.get("fallback_model"):
-        # The primary failed over; the turn's result belongs to the fallback.
-        cooldowns.record_failure(info["selected_model"], scope)
+        # The turn's result belongs to the fallback; the primary failed.
+        if not selected_skipped:
+            cooldowns.record_turn(info["selected_model"], scope, False)
         model = info["fallback_model"]
+    elif selected_skipped:
+        return
     else:
         model = info["selected_model"]
-    (cooldowns.record_success if success else cooldowns.record_failure)(model, scope)
+    cooldowns.record_turn(model, scope, success)
 
 
 # Optional shared secret. Unset = open (loopback-only deployments, tests). The desktop
@@ -256,6 +302,9 @@ class RouterHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path in dashboard.ASSETS:
+            asset_response(self, *dashboard.ASSETS[path])
+            return
         if not _authorized(self, path):
             _json_response(self, 401, {"error": "unauthorized"})
             return
@@ -324,6 +373,9 @@ class RouterHandler(BaseHTTPRequestHandler):
                 _json_response(self, 200, {"items": load_recent_decisions(
                     source_type=first("source_type"), nexus_project=first("nexus_project"), limit=limit)})
 
+            elif path in {"/dashboard/data", "/dashboard/history", "/dashboard/decision"}:
+                self._dashboard(path)
+
             elif path == "/pricing":
                 from .pricing import pricing_table
                 _json_response(self, 200, pricing_table())
@@ -366,6 +418,29 @@ class RouterHandler(BaseHTTPRequestHandler):
             traceback.print_exc()
             _json_response(self, 500, {"error": str(e)})
 
+    def _dashboard(self, path: str) -> None:
+        from urllib.parse import parse_qs
+
+        query = {key: values[0] for key, values in parse_qs(urlparse(self.path).query or "").items()}
+        try:
+            if path == "/dashboard/decision":
+                found = dashboard.decision(query.get("id", ""))
+                _json_response(self, 200 if found else 404, found or {"error": "decision_not_found"})
+                return
+            try:
+                days, limit = int(query.get("days", 7)), int(query.get("limit", 25))
+            except ValueError:
+                raise dashboard.BadQuery("days and limit must be whole numbers") from None
+            caller = query.get("caller") or None
+            if path == "/dashboard/data":
+                data = dashboard.overview(days, caller, query.get("baseline") or None)
+            else:
+                data = dashboard.history(query.get("q", ""), caller, query.get("outcome") or None, days,
+                                         query.get("before") or None, limit)
+            _json_response(self, 200, data)
+        except dashboard.BadQuery as exc:
+            _json_response(self, 400, {"error": str(exc)})
+
     def do_POST(self):
         path = urlparse(self.path).path
         if not _authorized(self, path):
@@ -394,11 +469,22 @@ class RouterHandler(BaseHTTPRequestHandler):
             self._handle_route_mode(body)
         elif path == "/observe":
             self._handle_observe(body)
+        elif path == "/plugin-events":
+            self._handle_plugin_event(body)
         else:
             _json_response(self, 404, {"error": "not_found"})
 
     def _handle_route(self, body: dict):
         try:
+            classifier_budget_ms = body.get("classifier_budget_ms")
+            if classifier_budget_ms is not None and (
+                type(classifier_budget_ms) is not int or not 0 <= classifier_budget_ms <= 60_000
+            ):
+                _json_response(self, 400, {"error": "classifier_budget_ms must be an integer from 0 to 60000"})
+                return
+            classifier_deadline = (
+                None if classifier_budget_ms is None else time.monotonic() + classifier_budget_ms / 1000
+            )
             message = body.get("message", "")
             has_image = bool(body.get("has_image", body.get("has_image_attachment", False)))
             cost_profile = body.get("cost_profile", "balanced")
@@ -416,6 +502,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             route_mode = body.get("route_mode")
             source_type = body.get("source_type") or "standalone"
             source_tag = body.get("source_tag")
+            a2a_peer = body.get("a2a_peer")
             mode = body.get("mode")
             allowed_providers = body.get("allowed_providers")
             if allowed_providers is not None and (
@@ -470,10 +557,9 @@ class RouterHandler(BaseHTTPRequestHandler):
                 classifier_source = "explicit"
 
             if classifier is None:
-                local_result = classify_with_local_model(
-                    message,
-                    pre_signals,
-                    conversation_context=classifier_context,
+                local_result = _classify_before(
+                    classifier_deadline,
+                    lambda: classify_with_local_model(message, pre_signals, conversation_context=classifier_context),
                 )
                 if local_result is not None:
                     classifier = local_result.classifier
@@ -497,10 +583,9 @@ class RouterHandler(BaseHTTPRequestHandler):
             # then heuristic/LLM next as before.
             _local_conf = getattr(local_result, "confidence", 1.0) if classifier_source == "local" else 1.0
             if classifier is None or _local_conf < float(os.getenv("JEV_LOCAL_FLOOR", "0.6")):
-                jev_result = classify_with_jev(
-                    message,
-                    pre_signals,
-                    conversation_context=classifier_context,
+                jev_result = _classify_before(
+                    classifier_deadline,
+                    lambda: classify_with_jev(message, pre_signals, conversation_context=classifier_context),
                 )
                 if jev_result is not None and (classifier is None or jev_result.confidence >= _local_conf):
                     classifier = jev_result.classifier
@@ -534,14 +619,17 @@ class RouterHandler(BaseHTTPRequestHandler):
                 classifier_source = "fallback"
 
             if classifier is None and use_llm:
-                classifier = classify_with_model(
-                    message=message,
-                    pre_signals=pre_signals,
-                    conversation_context=classifier_context,
-                    model=classifier_model,
-                    registry=registry,
-                    provider_health=provider_health,
-                    timeout_seconds=DEFAULT_CLASSIFIER_TIMEOUT_SECONDS,
+                classifier = _classify_before(
+                    classifier_deadline,
+                    lambda: classify_with_model(
+                        message=message,
+                        pre_signals=pre_signals,
+                        conversation_context=classifier_context,
+                        model=classifier_model,
+                        registry=registry,
+                        provider_health=provider_health,
+                        timeout_seconds=DEFAULT_CLASSIFIER_TIMEOUT_SECONDS,
+                    ),
                 )
                 if classifier is not None:
                     classifier_source = "llm"
@@ -586,6 +674,30 @@ class RouterHandler(BaseHTTPRequestHandler):
                     # the classifier's own cost/profile signal.
                     classifier.cost_profile = cost_profile
 
+            # A task the user already gave similar messages through feedback wins
+            # over the classifier until the next retrain learns it.
+            correction = None
+            if (
+                classifier_source != "explicit"
+                and normalized_route_mode in CORRECTION_MEMORY_ROUTE_MODES
+                and not (pre_signals.has_image or classifier.needs_vision)
+            ):
+                try:
+                    match = correction_memory.lookup(message)
+                except Exception as exc:  # the classifier's answer stands
+                    print(f"[router] correction memory unavailable: {exc}", flush=True)
+                    match = None
+                if match is not None and match.task_type != classifier.task_type:
+                    correction = match.explain(classifier.task_type, classifier_source)
+                    correction["from_confidence"] = classifier.confidence
+                    classifier.task_type = match.task_type
+                    classifier.subtype = None
+                    classifier.confidence = max(classifier.confidence, correction_memory.CONFIDENCE)
+                    classifier_debug["correction_memory"] = correction
+                    # Unreviewed decisions only become training data when the local
+                    # model chose them, so a memory pick never trains on itself.
+                    classifier_source = "memory"
+
             decision = _get_router().route(
                 classifier=classifier,
                 pre_signals=pre_signals,
@@ -601,6 +713,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                 experiment_key=experiment_key,
                 dry_run=dry_run,
                 available_models=available_models,
+                correction=correction,
+                a2a_peer=a2a_peer if isinstance(a2a_peer, str) else None,
             )
 
             local_bits = ""
@@ -613,6 +727,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                 local_bits += f" local_unavailable={classifier_debug['local_unavailable']}"
             if classifier_debug.get("guardrail_reason"):
                 local_bits += f" guardrail={classifier_debug['guardrail_reason']}"
+            if correction:
+                local_bits += f" correction_memory={correction['from_task']}->{correction['task_type']}"
 
             print(
                 "route"
@@ -665,7 +781,7 @@ class RouterHandler(BaseHTTPRequestHandler):
         except Exception as e:
             # No eligible model (e.g. none for the caller's allowed providers) is a
             # conflict the caller can act on, not a server fault.
-            no_model = isinstance(e, RuntimeError) and str(e).startswith("No eligible models")
+            no_model = isinstance(e, RuntimeError) and str(e).startswith("No eligible ")
             if not no_model:
                 traceback.print_exc()
             _json_response(self, 409 if no_model else 500, {"error": str(e)})
@@ -676,6 +792,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             if not decision_id:
                 _json_response(self, 400, {"error": "decision_id required"})
                 return
+            skipped = body.get("selected_skipped") is True
 
             update_outcome(
                 decision_id=decision_id,
@@ -683,6 +800,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 latency_ms=body.get("latency_ms"),
                 fallback_used=bool(body.get("fallback_used", False)),
                 fallback_model=body.get("fallback_model"),
+                selected_skipped=skipped,
                 user_override=bool(body.get("user_override", False)),
                 user_override_model=body.get("user_override_model"),
                 input_tokens=body.get("input_tokens"),
@@ -690,7 +808,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 total_tokens=body.get("total_tokens"),
             )
             try:
-                _observe_model_outcome(decision_id, bool(body.get("success", True)))
+                _observe_model_outcome(decision_id, bool(body.get("success", True)), skipped)
             except Exception as exc:  # advisory accounting must not fail the outcome
                 print(f"[router] model cooldown update failed: {exc}", flush=True)
 
@@ -734,6 +852,23 @@ class RouterHandler(BaseHTTPRequestHandler):
         )
         _json_response(self, 200, {"ok": True})
 
+    def _handle_plugin_event(self, body: dict):
+        """The OpenClaw plugin reports one observation; /diagnostics warns on failure streaks."""
+        kind, ok = body.get("kind"), body.get("ok")
+        channel, detail = body.get("channel"), body.get("detail")
+        if kind not in PLUGIN_EVENT_KINDS or not isinstance(ok, bool):
+            _json_response(self, 400, {"error": "kind must be message|card|route and ok a boolean"})
+            return
+        if any(v is not None and not (isinstance(v, str) and PLUGIN_EVENT_CODE.fullmatch(v)) for v in (channel, detail)):
+            _json_response(self, 400, {"error": "channel and detail must be short lowercase codes"})
+            return
+        try:
+            record_plugin_event(kind, ok, channel, detail)
+        except Exception as e:
+            _json_response(self, 500, {"error": str(e)})
+            return
+        _json_response(self, 200, {"ok": True})
+
     def _handle_probe(self, body: dict):
         try:
             providers = body.get("providers")
@@ -766,6 +901,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 source_user_id=body.get("source_user_id"),
                 metadata=body.get("metadata") if isinstance(body.get("metadata"), dict) else None,
             )
+            correction_memory.invalidate()
             _json_response(self, 200, {"ok": True, "feedback_id": feedback_id})
         except Exception as e:
             _json_response(self, 500, {"error": str(e)})
@@ -790,12 +926,15 @@ class RouterHandler(BaseHTTPRequestHandler):
 
 
 def run(port: int = DEFAULT_PORT, host: str = "127.0.0.1"):
-    ensure_schema()
+    router = _get_router()
     _get_cli_proxy()  # Validate interception configuration before accepting traffic.
+    # Warm local inference and scoring before the health endpoint admits traffic.
+    classify_with_local_model("Router startup warmup", PreSignals())
+    router.route(ClassifierOutput(task_type="general_chat"), dry_run=True)
     # Docker explicitly opts into 0.0.0.0; its published port stays loopback.
     server = ThreadingHTTPServer((host, port), RouterHandler)
     print(f"Nexus Router server listening on http://127.0.0.1:{port}")
-    print("Endpoints: /route /outcome /feedback /route-info /diagnostics /health /stats; "
+    print("Endpoints: /route /outcome /feedback /plugin-events /route-info /diagnostics /health /stats; "
           "CLI proxy: /v1/messages /v1/chat/completions /v1/responses /v1/models /v1/nexus/cli-status")
     try:
         server.serve_forever()

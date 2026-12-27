@@ -15,7 +15,8 @@ Sources:
 This script:
 1. Fetches structured data from each source
 2. Normalizes scores to 0.0–1.0 per router dimension
-3. Merges per-dimension contributions across sources with a weighted average:
+3. Uses AA as the primary comparable quality leaderboard when available; other
+   source contributions use a per-dimension weighted average:
       final_dim = sum(weight(source) * value(source)) / sum(weight(source))
    Only sources that actually provide a value for a dimension participate in
    that dimension's denominator.
@@ -36,6 +37,7 @@ Usage:
 import argparse
 import hashlib
 import json
+import math
 import re
 import statistics
 import sys
@@ -75,6 +77,9 @@ SOURCE_WEIGHTS: dict[str, float] = {
     "mgsm": 1.0,
     "hf_leaderboard": 0.8,
 }
+
+MIN_AA_MODELS = 20
+UNLISTED_GAP = 0.01
 
 FETCH_RETRY_DELAYS = (1.0, 2.0, 4.0)
 MAX_RETRY_AFTER_SECONDS = 15.0
@@ -131,46 +136,99 @@ def _mean(*values) -> Optional[float]:
     return sum(present) / len(present) if present else None
 
 
+# Interchangeable evals per slot, newest first, in the flat and nested spellings.
+AA_TESTS = {
+    "terminal": ("terminalbench-4-1", "terminalbench-4-0", "terminalbench-hard", "terminalbenchHard"),
+    "code": ("frontiercode-2-0", "scicode"),
+    "tau": ("tau2-bench", "tau2"),
+}
+
+
+def _aa_slug(row: dict) -> Optional[str]:
+    return row.get("slug") or (row.get("release") or {}).get("slug")
+
+
+def _finite(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
 def score_aa_models(models_raw: list[dict]) -> dict[str, dict]:
     """Turn Artificial Analysis leaderboard rows into score dimensions, keyed by slug.
 
-    The leaderboard uses camelCase fields and no longer publishes AA's coding
-    or agentic index, so both are rebuilt from their component evals. Quality
-    scores are relative to the leaderboard leader and mapped onto 0.5-1.0, the
-    range of the 0.70 default and the manual overrides, so a benchmarked
+    The leaderboard no longer publishes AA's coding or agentic index, so both are
+    rebuilt from their component evals. Every model is read on the same version of
+    an eval, the one most models have, and each eval counts relative to its leader:
+    a new model that skipped an old, easier eval must not look worse for it.
+
+    Quality scores are relative to the leaderboard leader and mapped onto 0.5-1.0,
+    the range of the 0.70 default and the manual overrides, so a benchmarked
     mid-tier model does not rank below one with no benchmark at all.
 
     List prices are left out: the paid models OpenClaw runs here go through
     subscriptions (Claude login, ChatGPT), where the quota penalty, not the
     per-token price, is what limits use.
     """
-    raw = {
-        m["slug"]: {
-            "reasoning": m.get("intelligenceIndex"),
-            "coding": _mean(m.get("terminalbenchHard"), m.get("scicode")),
-            "tools": _mean(m.get("terminalbenchHard"), m.get("tau2")),
-        }
-        for m in models_raw
-        if m.get("slug")
-    }
-    leaders = {
-        dim: max((dims[dim] for dims in raw.values() if isinstance(dims[dim], (int, float))), default=0.0)
-        for dim in ("reasoning", "coding", "tools")
-    }
+    def value(row, test):
+        flat = _finite(row.get(test))
+        return flat if flat is not None else _finite((row.get("scores") or {}).get(test))
 
-    result: dict[str, dict] = {}
-    for m in models_raw:
-        slug = m.get("slug")
-        if not slug:
+    rows = [row for row in models_raw if _aa_slug(row) and not row.get("deprecated")]
+    chosen = {}
+    for slot, tests in AA_TESTS.items():
+        coverage = {t: len({_aa_slug(row) for row in rows if value(row, t) is not None}) for t in tests}
+        chosen[slot] = max(tests, key=lambda t: coverage[t])  # a tie goes to the newest
+
+    # Pick one coherent effort variant, not last-row-wins or an artificial
+    # mixture of each variant's best dimensions.
+    best: dict[str, dict] = {}
+    for row in rows:
+        evals = {"reasoning": _finite(row.get("intelligenceIndex")), **{slot: value(row, t) for slot, t in chosen.items()}}
+        rank = tuple(-1.0 if v is None else v for v in evals.values())
+        slug = _aa_slug(row)
+        if slug not in best or rank > best[slug]["rank"]:
+            best[slug] = {"rank": rank, "evals": evals}
+
+    def relative(table: dict[str, dict]) -> dict[str, dict]:
+        leaders: dict[str, float] = {}
+        for entry in table.values():
+            for name, v in entry.items():
+                if v is not None:
+                    leaders[name] = max(leaders.get(name, 0.0), v)
+        return {slug: {name: max(0.0, v / leaders[name]) for name, v in entry.items()
+                       if v is not None and leaders[name] > 0} for slug, entry in table.items()}
+
+    ratios = relative({slug: entry["evals"] for slug, entry in best.items()})
+    dims = relative({slug: {
+        "reasoning": e.get("reasoning"),
+        "coding": _mean(e.get("terminal"), e.get("code")),
+        "tools": _mean(e.get("terminal"), e.get("tau")),
+    } for slug, e in ratios.items()})
+    return {slug: {dim: round(0.5 + 0.5 * v, 4) for dim, v in entry.items()} for slug, entry in dims.items() if entry}
+
+
+def _find_aa_rows(text: str) -> list[dict]:
+    """The page's array of models: the one with the most rows that name a model.
+
+    The same key also appears in axis labels and score cards, before or after the models.
+    """
+    decoder = json.JSONDecoder()
+    best: list[dict] = []
+    tried: set[int] = set()
+    for marker in re.finditer(r'"intelligenceIndex"', text):
+        start = text.rfind("[{", 0, marker.start())
+        if start == -1 or start in tried:
             continue
-        entry = {
-            dim: round(0.5 + 0.5 * max(0.0, min(1.0, value / leaders[dim])), 4)
-            for dim, value in raw[slug].items()
-            if isinstance(value, (int, float)) and leaders[dim] > 0
-        }
-        if entry:
-            result[slug] = entry
-    return result
+        tried.add(start)
+        try:
+            rows, _ = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        rows = [row for row in rows if isinstance(row, dict) and "intelligenceIndex" in row and _aa_slug(row)]
+        if len(rows) > len(best):
+            best = rows
+    return best
 
 
 def fetch_artificialanalysis() -> dict[str, dict]:
@@ -182,15 +240,12 @@ def fetch_artificialanalysis() -> dict[str, dict]:
 
     Fields extracted (see score_aa_models):
       intelligenceIndex                → reasoning
-      terminalbenchHard + scicode      → coding
-      terminalbenchHard + tau2         → tools
+      terminal + code evals (AA_TESTS)  → coding
+      terminal + tau evals (AA_TESTS)   → tools
 
-    The slug field is used for model name mapping.
+    The slug or release.slug field is used for catalog-based identity mapping.
     """
-    import re as _re
-
     PAGE_URL = "https://artificialanalysis.ai/leaderboards/models"
-    ARRAY_MARKER = '"critpt"'
 
     try:
         raw = _fetch_with_cache(
@@ -205,71 +260,10 @@ def fetch_artificialanalysis() -> dict[str, dict]:
         print(f"    artificialanalysis fetch error: {e}")
         return {}
 
-    # The data is JSON-escaped inside a Next.js HTML payload
-    # Unescape it first so we can parse the JSON normally
-    if '\\"critpt\\"' in raw:
-        # Find the outer string boundary and unescape it
-        idx = raw.find('\\"critpt\\"')
-        # Find the start of the enclosing string — look for [{ pattern escaped
-        start = raw.rfind('[{\\"', 0, idx)
-        if start != -1:
-            # Find the end: look for the closing ] of the array
-            # We'll extract a large slice and unescape it
-            end_hint = raw.find('\\"]', idx)
-            slice_raw = raw[start:end_hint + 20000] if end_hint != -1 else raw[start:start + 2_000_000]
-            # Unescape: replace \" with " and \\ with \
-            unescaped = slice_raw.replace('\\"', '"').replace('\\\\', '\\')
-            raw = unescaped  # continue with unescaped data
-            ARRAY_MARKER = '"critpt"'
-        else:
-            print("    artificialanalysis: could not find array start in escaped data")
-            return {}
-
-    # Find the array of model objects
-    idx = raw.find(ARRAY_MARKER)
-    if idx == -1:
-        print("    artificialanalysis: marker not found in page")
-        return {}
-
-    # Walk back to find the opening [ of the array
-    start = raw.rfind('[{', 0, idx)
-    if start == -1:
-        print("    artificialanalysis: could not find array start")
-        return {}
-
-    # Walk forward to find the end of the array
-    partial = raw[start:]
-    depth = 0
-    in_str = False
-    escape = False
-    end = -1
-    for i, c in enumerate(partial):
-        if escape:
-            escape = False
-            continue
-        if c == '\\' and in_str:
-            escape = True
-            continue
-        if c == '"' and not escape:
-            in_str = not in_str
-            continue
-        if not in_str:
-            if c in ('[', '{'):
-                depth += 1
-            elif c in (']', '}'):
-                depth -= 1
-                if depth == 0:
-                    end = i
-                    break
-
-    if end == -1:
-        print("    artificialanalysis: could not find array end")
-        return {}
-
-    try:
-        models_raw = json.loads(partial[:end + 1])
-    except Exception as e:
-        print(f"    artificialanalysis: JSON parse error: {e}")
+    # The data is JSON-escaped inside a Next.js HTML payload.
+    models_raw = _find_aa_rows(raw) or _find_aa_rows(raw.replace('\\"', '"').replace('\\\\', '\\'))
+    if not models_raw:
+        print("    [warning] artificialanalysis: no model rows found; the page layout may have changed", file=sys.stderr)
         return {}
 
     print(f"    {len(models_raw)} models found in AA page")
@@ -304,7 +298,10 @@ def fetch_artificialanalysis() -> dict[str, dict]:
     for slug, scores in score_aa_models(models_raw).items():
         oc_model = SLUG_MAP.get(slug) or _map_public_model_name(slug.replace("-", " ")) or _map_public_model_name(slug)
         if oc_model:
-            result[oc_model] = {"_source": "artificialanalysis", "_updated_at": TODAY, **scores}
+            previous = result.get(oc_model, {})
+            rank = lambda dims: tuple(dims.get(d, -1.0) for d in ("reasoning", "coding", "tools"))
+            if not previous or rank(scores) > rank(previous):
+                result[oc_model] = {"_source": "artificialanalysis", "_updated_at": TODAY, **scores}
 
     # gemini-3.1-pro-preview should be in both providers
     g31 = result.get("google-gemini-cli/gemini-3.1-pro-preview")
@@ -396,9 +393,6 @@ def fetch_livebench() -> dict[str, dict]:
 
     # Map LiveBench model names → OpenClaw provider/model IDs
     MODEL_MAP = {
-        "claude-3-5-sonnet-20241022":          "github-copilot/claude-sonnet-4",
-        "claude-3-7-sonnet-20250219-base":     "github-copilot/claude-sonnet-4.5",
-        "claude-3-opus-20240229":              "github-copilot/claude-opus-4.5",
         "gemini-2.0-flash":                    "google-gemini-cli/gemini-2.0-flash",
         "gemini-2.0-flash-001":                "google-gemini-cli/gemini-2.0-flash",
         "gemini-2.5-pro-exp-03-25":            "google-gemini-cli/gemini-2.5-pro",
@@ -408,7 +402,10 @@ def fetch_livebench() -> dict[str, dict]:
 
     result: dict[str, dict] = {}
     for lb_model, scores in raw_scores.items():
-        oc_model = MODEL_MAP.get(lb_model)
+        # New catalog identities need no source-code entry. Legacy aliases may
+        # normalize the same model, but must never transfer an older generation's
+        # benchmark onto a newer one.
+        oc_model = _map_public_model_name(lb_model) or MODEL_MAP.get(lb_model)
         if not oc_model:
             continue
 
@@ -565,6 +562,9 @@ def _model_alias_candidates(text: str) -> list[str]:
     trimmed = re.sub(r"-(20\d{2}(?:-?\d{2}(?:-?\d{2})?)?)(-|$)", "-", trimmed)
     trimmed = re.sub(r"-(\d{2}(?:-\d{2}){1,2})(-|$)", "-", trimmed)
     trimmed = re.sub(r"-+", "-", trimmed).strip("-")
+    # Effort labels identify an eval setting, not a different generation.
+    # Exact identities are tried first, so a real model named '...-max' wins.
+    trimmed = re.sub(r"-(low|medium|high|xhigh|max)(?:-reasoning)?$", "", trimmed)
     if trimmed and trimmed not in candidates:
         candidates.append(trimmed)
     return candidates
@@ -588,6 +588,8 @@ def _build_catalog_alias_index() -> dict[str, list[str]]:
             _normalize_model_alias(model_key),
             _normalize_model_alias(display_name),
         }
+        if "/" in model_key:
+            candidates.add(_normalize_model_alias(model_key.split("/", 1)[1]))
         if provider in {"github-copilot", "google-gemini-cli", "openai-codex"}:
             candidates.add(_normalize_model_alias(model_key.replace(".", "-")))
         for candidate in {c for c in candidates if c}:
@@ -1070,17 +1072,28 @@ def _compute_dimension_confidence(values: list[float], total_weight: float) -> f
 
 
 def aggregate_source_entries(entries: list[dict]) -> dict:
-    """Combine multiple source payloads for one model using per-dimension weights."""
+    """Anchor quality on AA; weight fallback/other dimensions with provenance."""
     aggregated: dict = {}
     confidence: dict[str, float] = {}
     contributing_sources: set[str] = set()
+    dimension_sources: dict[str, list[str]] = {}
 
     for dim in SCORE_DIMS:
         numerator = 0.0
         denominator = 0.0
         dim_sources: set[str] = set()
         dim_values: list[float] = []
-        for entry in entries:
+        dimension_entries = entries
+        # AA quality scores are leader-relative, while e.g. LiveBench is raw
+        # accuracy. Do not dilute a comparable AA ranking merely because one
+        # model has extra source coverage on a different scale. Prefer the
+        # common primary leaderboard for quality; other sources are fallbacks.
+        if dim in {"coding", "reasoning", "review", "summarize"}:
+            primary = [e for e in entries if e.get(dim) is not None
+                       and _canonical_source_name(e.get("_source", "")) == "artificialanalysis"]
+            if primary:
+                dimension_entries = primary
+        for entry in dimension_entries:
             if dim not in entry or entry[dim] is None:
                 continue
             source_name = _canonical_source_name(entry.get("_source", ""))
@@ -1095,9 +1108,12 @@ def aggregate_source_entries(entries: list[dict]) -> dict:
             aggregated[dim] = round(numerator / denominator, 4)
             confidence[dim] = _compute_dimension_confidence(dim_values, denominator)
             contributing_sources.update(dim_sources)
+            dimension_sources[dim] = sorted(dim_sources)
 
     if confidence:
         aggregated["_confidence"] = confidence
+    if dimension_sources:
+        aggregated["_metadata"] = {"dimension_sources": dimension_sources}
     if contributing_sources:
         aggregated["_sources"] = sorted(contributing_sources)
         aggregated["_source"] = "+".join(sorted(contributing_sources))
@@ -1112,10 +1128,27 @@ def merge_scores(existing: dict, new_scores: dict, force: bool) -> dict:
     Merge aggregated benchmark scores into an existing model entry.
     If force=False, existing non-null scores are preserved.
     """
+    # Exact measurements replace synthetic inherited/catalog rows and their
+    # provenance, or densification would revert the new score to its old donor.
+    if (
+        _has_score_dimensions(new_scores) and _is_real_benchmark_source(new_scores)
+        and not _is_real_benchmark_source(existing)
+    ):
+        existing = {}
     merged = dict(existing)
     for dim in SCORE_DIMS:
         if dim in new_scores and (force or dim not in merged):
             merged[dim] = new_scores[dim]
+
+    metadata = dict(existing.get("_metadata") or {})
+    dimension_sources = dict(metadata.get("dimension_sources") or {})
+    for dim, sources in ((new_scores.get("_metadata") or {}).get("dimension_sources") or {}).items():
+        if force or dim not in existing:
+            dimension_sources[dim] = sources
+    if dimension_sources:
+        metadata["dimension_sources"] = dimension_sources
+    if metadata:
+        merged["_metadata"] = metadata
 
     existing_confidence = existing.get("_confidence") or {}
     new_confidence = new_scores.get("_confidence") or {}
@@ -1136,6 +1169,56 @@ def merge_scores(existing: dict, new_scores: dict, force: bool) -> dict:
         merged["_source"] = "+".join(all_sources)
     merged["_updated_at"] = TODAY
     return merged
+
+
+def refresh_unlisted_scores(merged: dict[str, dict], measured: dict[str, dict], previous: dict[str, dict]) -> list[str]:
+    """Update leaderboard scores that this run did not measure (`measured`: what it did).
+
+    Scores are relative to the leader of their day, so an old score would stay on top
+    forever. The same model under another provider takes the new score. Any other old
+    score moves as much as the models scored both in `previous` and now, and stays just
+    below the best new one in its model family (gpt, claude).
+    Changes `merged` in place and returns the models it lowered.
+    """
+    if len(measured) < MIN_AA_MODELS:
+        return []  # a partial page says nothing about who left
+
+    def name(model_id):
+        return model_id.rsplit("/", 1)[-1].replace(".", "-").lower()
+
+    def family(model_id):
+        return re.match(r"[a-z]*", name(model_id)).group()
+
+    shift = {}
+    for dim in ("reasoning", "coding", "tools"):
+        moves = [(scores[dim] - 0.5) / (previous[m][dim] - 0.5) for m, scores in measured.items()
+                 if scores.get(dim) is not None and (previous.get(m, {}).get(dim) or 0) > 0.6]
+        # Only downwards: a leader that left the page is no reason to raise an old score.
+        shift[dim] = min(1.0, statistics.median(moves)) if len(moves) >= 5 else 1.0
+
+    twins = {name(m): scores for m, scores in sorted(measured.items())}
+    lowered = set()
+    for model_id, entry in merged.items():
+        source = str(entry.get("_source"))
+        if "artificialanalysis" not in source or "inherited:" in source:
+            continue
+        for dim in ("reasoning", "coding", "tools"):
+            if entry.get(dim) is None or measured.get(model_id, {}).get(dim) is not None:
+                continue
+            twin = twins.get(name(model_id), {}).get(dim)
+            if twin is not None:
+                entry[dim] = twin
+                continue
+            current = {m: scores[dim] for m, scores in measured.items() if scores.get(dim) is not None}
+            best = max((v for m, v in current.items() if family(m) == family(model_id)),
+                       default=max(current.values(), default=None))
+            score = 0.5 + (entry[dim] - 0.5) * shift[dim] if entry[dim] > 0.5 else entry[dim]
+            if best is not None:
+                score = min(score, best - UNLISTED_GAP)
+            if round(score, 4) < entry[dim]:
+                entry[dim] = round(score, 4)
+                lowered.add(model_id)
+    return sorted(lowered)
 
 
 def _load_catalog_models() -> list[str]:
@@ -1279,6 +1362,11 @@ def main():
     merged = dict(existing)
     for model_id, new_scores in aggregated_new.items():
         merged[model_id] = merge_scores(merged.get(model_id, {}), new_scores, args.force)
+
+    measured = {m: e for m, entries in all_new.items() for e in entries if e.get("_source") == "artificialanalysis"}
+    lowered = refresh_unlisted_scores(merged, measured, existing)
+    if lowered:
+        print(f"Old leaderboard scores kept below current models: {len(lowered)}")
 
     # Then densify over the full OC catalog so every model has a row.
     merged = densify_benchmark_scores(merged)

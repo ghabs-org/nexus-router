@@ -4,6 +4,8 @@ import math
 import re
 import threading
 
+from .complexity import assess
+
 _LOCK = threading.Lock()
 # These are conservative multilingual indicators, not calibrated probabilities.
 _DEEP = re.compile(r'\b(architecture|architettura|architektur|arquitectura|root cause|causa radice|causa raíz|ursache|conflicting|contradictory|contraddittori\w*|contradicto\w*|widersprüch\w*|trade.off|due diligence|risk assessment|valut\w* (?:il |i |dei )?risch\w*|évalu\w* les risques|evalu\w* (?:los )?riesgos)\b', re.I)
@@ -30,10 +32,12 @@ def local_prediction(text):
 class TaskClassifier:
     def __init__(self, settings, profiles, default):
         self.settings, self.profiles, self.default = settings, profiles, default
-        if set(settings) - {'mode','use_local','min_confidence','min_margin','task_profiles'}:
+        if set(settings) - {'mode','use_local','use_complexity','min_confidence','min_margin','task_profiles'}:
             raise ValueError('Unknown classifier setting')
         if type(settings.get('use_local', False)) is not bool:
             raise ValueError('classifier.use_local must be boolean')
+        if type(settings.get('use_complexity', False)) is not bool:
+            raise ValueError('classifier.use_complexity must be boolean')
         for key, fallback in [('min_confidence', .8), ('min_margin', .15)]:
             value = settings.get(key, fallback)
             if type(value) not in {int,float} or not math.isfinite(value) or not 0 <= value <= 1:
@@ -83,4 +87,11 @@ class TaskClassifier:
             if _SUMMARY.search(text):
                 result.update(source='multilingual_indicators',task_type='summarization',complexity='medium',fallback_reason=None)
                 return self.mapping['summarization'], result
+            if self.settings.get('use_complexity',False):
+                signal = assess(text)
+                if signal.evidence and signal.level != 'medium':
+                    task = 'reasoning' if signal.level == 'high' else 'fast_utility'
+                    result.update(source='complexity_signal',task_type=task,complexity=signal.level,
+                                  indicators=list(signal.reasons),fallback_reason=None)
+                    return self.mapping[task], result
         return self.default,result

@@ -243,3 +243,216 @@ def test_routing_yaml_reload_keeps_valid_pins_and_survives_bad_edits(harness, tm
     os.utime(config_file, (time.time() + 10, time.time() + 10))
     assert client.post("/v1/messages", json=payload(), headers={"x-session-id": "keep"}).status_code == 200
     assert live.routes[MAIN] == [Target("primary", "main")]  # bad edit ignored
+
+
+def _write_yaml_and_bump(path, content, bump):
+    path.write_text(content)
+    ts = time.time() + bump
+    os.utime(path, (ts, ts))
+
+
+import os
+
+
+def test_atomic_reload_rejects_partial_invalid_configs_and_applies_later_valid_edit(harness, tmp_path, monkeypatch):
+    import yaml
+
+    from src import cli_proxy as module
+
+    client, proxy, _ = harness
+    policies = tmp_path / "policies"
+    policies.mkdir()
+    config_file = policies / "routing.yaml"
+    base_cfg = {
+        **proxy.config,
+        "max_pins": 100,
+        "pin_ttl_seconds": 3600.0,
+    }
+    config_file.write_text(yaml.safe_dump({"cli_proxy": base_cfg}))
+    monkeypatch.setattr(module, "POLICIES_ROOT", policies)
+    live = CliProxy()
+    monkeypatch.setattr(server, "_cli_proxy", live)
+
+    headers = {"x-session-id": "atomic-pin"}
+    first = client.post("/v1/messages", json=payload(), headers=headers)
+    assert first.status_code == 200
+    assert first.headers["X-Nexus-Routed-Model"] == "primary:main"
+    initial_pins = dict(live.pins)
+    assert len(initial_pins) == 1
+
+    changed_routes = {**base_cfg["routes"], "MAIN_EXECUTION": ["fallback:backup"]}
+    invalid_yaml_docs = [
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "max_pins": "bad"}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "max_pins": 0}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "max_pins": -1}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "max_pins": True}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "max_pins": None}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "pin_ttl_seconds": "bad"}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "pin_ttl_seconds": 0}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "pin_ttl_seconds": -5}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "pin_ttl_seconds": True}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "pin_ttl_seconds": None}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": changed_routes, "pin_ttl_seconds": float("nan")}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": {**base_cfg["routes"], "MAIN_EXECUTION": [123]}}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": {**base_cfg["routes"], "MAIN_EXECUTION": ["nocolon"]}}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": {**base_cfg["routes"], "MAIN_EXECUTION": ["primary:"]}}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": {**base_cfg["routes"], "MAIN_EXECUTION": ["ghost:m"]}}}),
+        yaml.safe_dump({"cli_proxy": {**base_cfg, "routes": {**base_cfg["routes"], "MAIN_EXECUTION": "primary:main"}}}),
+        "- item\n",
+    ]
+    for idx, doc in enumerate(invalid_yaml_docs, start=1):
+        _write_yaml_and_bump(config_file, doc, idx * 2)
+        res = client.post("/v1/messages", json=payload(), headers=headers)
+        assert res.status_code == 200
+        assert res.headers["X-Nexus-Routed-Model"] == "primary:main"
+        assert res.headers["X-Nexus-Cache-Pinned"] == "true"
+        assert live.routes[MAIN] == [Target("primary", "main"), Target("fallback", "backup")]
+        assert live.max_pins == 100
+        assert live.pin_ttl == 3600.0
+        assert list(live.pins.keys()) == list(initial_pins.keys())
+
+    valid_cfg = {**base_cfg, "routes": changed_routes, "max_pins": 10, "pin_ttl_seconds": 120}
+    _write_yaml_and_bump(config_file, yaml.safe_dump({"cli_proxy": valid_cfg}), 100)
+    res = client.post("/v1/messages", json=payload(), headers=headers)
+    assert res.status_code == 200
+    assert res.headers["X-Nexus-Routed-Model"] == "fallback:backup"
+    assert res.headers["X-Nexus-Cache-Pinned"] == "false"
+    assert live.routes[MAIN] == [Target("fallback", "backup")]
+    assert live.max_pins == 10
+    assert live.pin_ttl == 120.0
+
+
+def _health_logs():
+    with db._connect() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM provider_health_log ORDER BY rowid")]
+
+
+@pytest.mark.parametrize("bad_body", [
+    {"choices": []},
+    {},
+    {"choices": [{}]},
+])
+def test_malformed_chat_200_falls_back_without_duplicate_records(harness, bad_body):
+    client, proxy, upstreams = harness
+    # Use housekeeping so configured order tries chat-only primary before messages-native backup.
+    proxy.routes[CallCategory.STATELESS_HOUSEKEEPING] = [Target("primary", "main"), Target("fallback", "backup")]
+    proxy.providers["primary"]["protocols"] = ["chat"]
+    proxy.providers["fallback"]["protocols"] = ["messages"]
+
+    def bad_primary(handler, body):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.end_headers()
+        handler.wfile.write(json.dumps(bad_body).encode())
+
+    upstreams[0].respond = bad_primary
+    body = {"model": "cli", "system": "Summarize the conversation", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
+    response = client.post("/v1/messages", json=body)
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Nexus-Routed-Model"] == "fallback:backup"
+    turn_rows = turns()
+    assert len(turn_rows) == 1
+    assert turn_rows[0]["target"] == "fallback:backup"
+    logs = _health_logs()
+    primary_logs = [row for row in logs if row["provider"] == "primary"]
+    fallback_logs = [row for row in logs if row["provider"] == "fallback"]
+    assert len(primary_logs) == 1 and primary_logs[0]["error_type"] == "server"
+    assert len(fallback_logs) == 1 and fallback_logs[0]["error_type"] is None
+
+
+def test_all_candidates_malformed_returns_structured_503(harness):
+    client, proxy, upstreams = harness
+    proxy.providers["primary"]["protocols"] = ["chat"]
+    proxy.providers["fallback"]["protocols"] = ["chat"]
+
+    def empty_choices(handler, body):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.end_headers()
+        handler.wfile.write(b'{"choices":[]}')
+
+    upstreams[0].respond = empty_choices
+    upstreams[1].respond = empty_choices
+    body = {"model": "cli", "system": "Do work", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
+    response = client.post("/v1/messages", json=body)
+    assert response.status_code == 503
+    err = response.json()["error"]
+    assert err["type"] == "overloaded_error"
+    assert len(err["attempts"]) == 2
+    assert any("primary:main" in a for a in err["attempts"])
+    assert any("fallback:backup" in a for a in err["attempts"])
+    turn_rows = turns()
+    assert len(turn_rows) == 1
+    assert turn_rows[0]["target"] is None
+    logs = _health_logs()
+    assert len([r for r in logs if r["provider"] == "primary"]) == 1
+    assert len([r for r in logs if r["provider"] == "fallback"]) == 1
+
+
+def test_partial_converted_stream_does_not_replay_or_duplicate_records(harness):
+    client, proxy, upstreams = harness
+    proxy.routes[CallCategory.STATELESS_HOUSEKEEPING] = [Target("primary", "main"), Target("fallback", "backup")]
+    proxy.providers["primary"]["protocols"] = ["chat"]
+    proxy.providers["fallback"]["protocols"] = ["messages"]
+
+    def partial_stream(handler, body):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        handler.wfile.write(b'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n')
+        handler.wfile.flush()
+        handler.wfile.write(b'data: {"choices":"bad"}\n\n')
+
+    upstreams[0].respond = partial_stream
+    body = {"model": "cli", "system": "Summarize the conversation", "stream": True, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
+    with client.stream("POST", "/v1/messages", json=body) as response:
+        assert response.status_code == 200
+        raw = b"".join(response.iter_bytes())
+    assert b"message_start" in raw
+    assert not upstreams[1].requests
+    turn_rows = turns()
+    assert len(turn_rows) == 1
+    assert turn_rows[0]["http_status"] == 502
+    primary_logs = [r for r in _health_logs() if r["provider"] == "primary"]
+    assert len(primary_logs) == 1 and primary_logs[0]["error_type"] == "server"
+
+
+def test_tool_only_and_explicit_upstream_error_do_not_fallback(harness):
+    client, proxy, upstreams = harness
+    proxy.routes[CallCategory.STATELESS_HOUSEKEEPING] = [Target("primary", "main"), Target("fallback", "backup")]
+    proxy.providers["primary"]["protocols"] = ["chat"]
+    proxy.providers["fallback"]["protocols"] = ["messages"]
+
+    def tool_only(handler, body):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.end_headers()
+        handler.wfile.write(json.dumps({
+            "id": "chat-tool",
+            "choices": [{
+                "message": {"content": None, "tool_calls": [{"id": "t1", "function": {"name": "read", "arguments": '{"p":"a"}'}}]},
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+        }).encode())
+
+    upstreams[0].respond = tool_only
+    body = {"model": "cli", "system": "Summarize the conversation", "messages": [{"role": "user", "content": "read a"}], "max_tokens": 64}
+    res1 = client.post("/v1/messages", json=body)
+    assert res1.status_code == 200
+    assert res1.headers["X-Nexus-Routed-Model"] == "primary:main"
+    assert res1.json()["content"] == [{"type": "tool_use", "id": "t1", "name": "read", "input": {"p": "a"}}]
+    assert not upstreams[1].requests
+
+    def upstream_error(handler, body):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.end_headers()
+        handler.wfile.write(json.dumps({"error": {"type": "invalid_request_error", "message": "bad"}}).encode())
+
+    upstreams[0].respond = upstream_error
+    res2 = client.post("/v1/messages", json=body)
+    assert res2.status_code == 200
+    assert res2.headers["X-Nexus-Routed-Model"] == "primary:main"
+    assert res2.json() == {"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}}
+    assert not upstreams[1].requests

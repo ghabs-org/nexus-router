@@ -116,23 +116,62 @@ TO_CHAT_STOP = {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "leng
 
 def convert_response(body: dict, source: str, model: str) -> dict:
     """source is the client's protocol; the upstream uses the other protocol."""
-    if "error" in body:
+    if not isinstance(body, dict):
+        raise UnsupportedConversion("Upstream response must be a JSON object")
+    if body.get("error") is not None:
         return {"type": "error", "error": body["error"]} if source == "messages" else {"error": body["error"]}
-    usage = body.get("usage") or {}
+    usage = body.get("usage")
+    if usage is None:
+        usage = {}
+    if not isinstance(usage, dict):
+        raise UnsupportedConversion("Upstream response has invalid usage")
     if source == "messages":
-        choice = body["choices"][0]
-        message = choice["message"]
-        blocks = [{"type": "text", "text": message["content"]}] if message.get("content") else []
-        for call in message.get("tool_calls", []):
-            blocks.append({"type": "tool_use", "id": call["id"], "name": call["function"]["name"], "input": json.loads(call["function"]["arguments"])})
+        choices = body.get("choices")
+        if not isinstance(choices, list) or len(choices) == 0:
+            raise UnsupportedConversion("Upstream response missing choices")
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise UnsupportedConversion("Upstream choice must be an object")
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise UnsupportedConversion("Upstream response missing message")
+        content = message.get("content")
+        if content is not None and not isinstance(content, str):
+            raise UnsupportedConversion("Upstream message content must be text")
+        blocks = [{"type": "text", "text": content}] if content else []
+        tool_calls = message.get("tool_calls")
+        if tool_calls is None:
+            tool_calls = []
+        if not isinstance(tool_calls, list):
+            raise UnsupportedConversion("Upstream response has invalid tool_calls")
+        for call in tool_calls:
+            if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"]:
+                raise UnsupportedConversion("Upstream response has invalid tool_call")
+            fn = call.get("function")
+            if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"] or not isinstance(fn.get("arguments"), str):
+                raise UnsupportedConversion("Upstream response has invalid tool_call function")
+            try:
+                parsed_args = json.loads(fn["arguments"])
+            except ValueError as exc:
+                raise UnsupportedConversion("Upstream tool_call arguments are not valid JSON") from exc
+            blocks.append({"type": "tool_use", "id": call["id"], "name": fn["name"], "input": parsed_args})
         return {"id": body.get("id", "msg_" + uuid.uuid4().hex), "type": "message", "role": "assistant",
                 "model": model, "content": blocks, "stop_reason": TO_MESSAGES_STOP.get(choice.get("finish_reason"), "end_turn"),
                 "stop_sequence": None, "usage": {"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": usage.get("completion_tokens", 0)}}
+    content_blocks = body.get("content")
+    if not isinstance(content_blocks, list):
+        raise UnsupportedConversion("Upstream response missing content")
     message = {"role": "assistant", "content": ""}
-    for block in body.get("content", []):
+    for block in content_blocks:
+        if not isinstance(block, dict) or "type" not in block:
+            raise UnsupportedConversion("Malformed content block in upstream response")
         if block["type"] == "text":
+            if not isinstance(block.get("text"), str):
+                raise UnsupportedConversion("Malformed text block in upstream response")
             message["content"] += block["text"]
         elif block["type"] == "tool_use":
+            if not isinstance(block.get("id"), str) or not isinstance(block.get("name"), str) or "input" not in block:
+                raise UnsupportedConversion("Malformed tool_use block in upstream response")
             message.setdefault("tool_calls", []).append({"id": block["id"], "type": "function", "function": {"name": block["name"], "arguments": json.dumps(block["input"])}})
         else:
             raise UnsupportedConversion("Upstream returned non-portable content")
@@ -172,6 +211,8 @@ async def convert_stream(response, source: str, model: str):
         if not raw or raw == "[DONE]":
             continue
         data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise UnsupportedConversion("Upstream SSE payload must be a JSON object")
         if data.get("error"):
             yield _sse({"type": "error", "error": data["error"]}, "error" if source == "messages" else None)
             return
@@ -181,14 +222,26 @@ async def convert_stream(response, source: str, model: str):
                     "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}}, "message_start")
                 started = True
             usage = data.get("usage") or {}
+            if not isinstance(usage, dict):
+                raise UnsupportedConversion("Upstream SSE usage must be an object")
             input_tokens = usage.get("prompt_tokens", input_tokens)
             output_tokens = usage.get("completion_tokens", output_tokens)
-            for choice in data.get("choices", []):
-                delta = choice.get("delta", {})
+            choices = data.get("choices") or []
+            if not isinstance(choices, list):
+                raise UnsupportedConversion("Upstream SSE choices must be a list")
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    raise UnsupportedConversion("Upstream SSE choice must be an object")
+                delta = choice.get("delta") or {}
+                if not isinstance(delta, dict):
+                    raise UnsupportedConversion("Upstream SSE delta must be an object")
                 additions = []
                 if delta.get("content"):
                     additions.append(("text", {"type": "text", "text": ""}, {"type": "text_delta", "text": delta["content"]}))
-                for call in delta.get("tool_calls", []):
+                tool_calls = delta.get("tool_calls") or []
+                if not isinstance(tool_calls, list):
+                    raise UnsupportedConversion("Upstream SSE tool_calls must be a list")
+                for call in tool_calls:
                     key = ("tool", call["index"])
                     fn = call.get("function", {})
                     additions.append((key, {"type": "tool_use", "id": call.get("id"), "name": fn.get("name"), "input": {}},

@@ -68,6 +68,28 @@ def test_normalize_skips_configured_models_outside_the_allowlist():
     assert sorted(m["id"] for m in configured) == ["anthropic/claude-opus-5-5", "nvidia/m0"]
 
 
+def test_selectable_untagged_models_require_exact_opt_in_availability_and_allowlist():
+    raw = {
+        "models": [
+            _entry("openai/old"),
+            {"key": "openai/new", "available": True},
+            {"key": "openai/not-opted-in", "available": True},
+            {"key": "openai/unavailable", "available": False},
+            {"key": "other/not-permitted", "available": True},
+        ],
+        "modelPolicyAllow": ["openai/*"],
+    }
+    policy = {"include_unmarked_models": [
+        "openai/new", "openai/unavailable", "other/not-permitted", "openai/absent",
+    ]}
+
+    assert [m["id"] for m in normalize(raw, {}, policy, {}, configured_only=True)] == [
+        "openai/old", "openai/new",
+    ]
+    raw.pop("modelPolicyAllow")
+    assert [m["id"] for m in normalize(raw, {}, policy, {}, configured_only=True)] == ["openai/old"]
+
+
 def test_free_models_score_full_cost_unless_overridden():
     raw = {"models": [_entry("nvidia/m0"), _entry("nvidia/m1"), _entry("anthropic/claude-opus-5-5")]}
     overrides = {"overrides": {"nvidia/m1": {"cost": 0.9}}}
@@ -99,3 +121,61 @@ def test_review_and_summarize_derive_from_benchmarked_dimensions():
     assert scores["summarize"] == 0.9
     assert scores["review"] == 0.85
     assert source["review"] == "derived:benchmark_coding_reasoning"
+
+
+def test_cli_proxy_and_subscription_models_inherit_sibling_benchmarks():
+    benchmarks = {
+        "models": {
+            "openai/gpt-6.3-astra": {"_source": "artificialanalysis", "coding": 0.95, "reasoning": 0.99},
+            "anthropic/claude-opus-5-5": {"_source": "artificialanalysis", "coding": 0.99, "reasoning": 0.96},
+            "anthropic/claude-fable-5-2": {"_source": "artificialanalysis", "coding": 0.98, "reasoning": 1.0},
+            "google/gemini-4-neon": {"_source": "artificialanalysis", "coding": 0.91, "reasoning": 0.92},
+            "openrouter/xiaomi/mimo-v2.6-flash": {"_source": "artificialanalysis", "coding": 0.78, "reasoning": 0.76},
+        }
+    }
+    cases = [
+        ("cli-proxy", "codex:gpt-6.3-astra", "openai/gpt-6.3-astra", 0.95),
+        ("cli-proxy", "cc:opus-5-5", "anthropic/claude-opus-5-5", 0.99),
+        ("cli-proxy", "cc:opus-5-5:high", "anthropic/claude-opus-5-5", 0.99),
+        ("cli-proxy", "copilot:fable-5.2", "anthropic/claude-fable-5-2", 0.98),
+        ("cli-proxy", "agy:gem-4-neon", "google/gemini-4-neon", 0.91),
+        ("subscription", "agy:gem-4-neon-low", "google/gemini-4-neon", 0.91),
+        ("cli-proxy", "opencode:opencode/mimo-v2.6-flash-free", "openrouter/xiaomi/mimo-v2.6-flash", 0.78),
+    ]
+    features = {"contextWindow": 200_000, "supportsVision": False}
+    for provider, model_id, expected_donor, expected_coding in cases:
+        scores, source = resolve_scores(provider, model_id, features, {}, benchmarks)
+        assert scores["coding"] == expected_coding, f"{provider}/{model_id}"
+        assert source["coding"] == f"benchmark-inherited:{expected_donor}:artificialanalysis"
+
+
+def test_cli_proxy_bare_aliases_stay_on_global_default():
+    benchmarks = {
+        "models": {
+            "anthropic/claude-opus-5-5": {"_source": "artificialanalysis", "coding": 0.99, "reasoning": 0.96},
+            "google/gemini-4-neon": {"_source": "artificialanalysis", "coding": 0.91, "reasoning": 0.92},
+        }
+    }
+    features = {"contextWindow": 200_000, "supportsVision": False}
+    for model_id in ("cc", "cc:opus", "agy"):
+        scores, source = resolve_scores("cli-proxy", model_id, features, {}, benchmarks)
+        assert scores["coding"] == 0.70, model_id
+        assert source["coding"] == "global:default", model_id
+
+
+def test_google_antigravity_effort_suffix_models_inherit_sibling_benchmarks():
+    benchmarks = {
+        "models": {
+            "google/gemini-4-neon": {"_source": "artificialanalysis", "coding": 0.91, "reasoning": 0.92},
+            "google/gemini-4-carbon": {"_source": "artificialanalysis", "coding": 0.86, "reasoning": 0.88},
+        }
+    }
+    features = {"contextWindow": 200_000, "supportsVision": True}
+    cases = [
+        ("gemini-4-neon-high", "google/gemini-4-neon", 0.91),
+        ("gemini-4-carbon-medium", "google/gemini-4-carbon", 0.86),
+    ]
+    for model_id, expected_donor, expected_coding in cases:
+        scores, source = resolve_scores("google-antigravity", model_id, features, {}, benchmarks)
+        assert scores["coding"] == expected_coding, model_id
+        assert source["coding"] == f"benchmark-inherited:{expected_donor}:artificialanalysis"

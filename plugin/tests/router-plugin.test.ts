@@ -22,12 +22,15 @@ const {
   resetInMemoryRoutingState,
   normalizeAgentEndEvent,
   toModelRef,
-  hasExplicitModelSelection,
   isConfiguredOwner,
   formatRouteInfo,
   formatDiagnostics,
+  a2aPeer,
   routerHeaders,
   setRouterToken,
+  enqueuePendingOutcome,
+  peekPendingOutcome,
+  shiftPendingOutcome,
 } = __testHelpers;
 
 test("explicit auto mode stays sticky beyond the recent-message TTL", async () => {
@@ -294,14 +297,6 @@ test("model refs compare with the provider prefix", () => {
   assert.equal(toModelRef("openai", undefined), undefined);
 });
 
-test("a run off the configured default is left alone by the router", () => {
-  const config = { agents: { defaults: { model: { primary: "nvidia/default" } } } };
-  assert.equal(hasExplicitModelSelection(config, { modelProviderId: "openai", modelId: "pinned" }), true);
-  assert.equal(hasExplicitModelSelection(config, { modelProviderId: "nvidia", modelId: "default" }), false);
-  assert.equal(hasExplicitModelSelection(config, {}), false);
-  assert.equal(hasExplicitModelSelection({}, { modelProviderId: "openai", modelId: "pinned" }), false);
-});
-
 test("the /route shortcut only accepts configured owners", () => {
   const config = { commands: { ownerAllowFrom: ["telegram:123"] } };
   assert.equal(isConfiguredOwner(config, "telegram", "123"), true);
@@ -372,4 +367,54 @@ test("router calls carry the configured token and nothing when unset", () => {
   assert.deepEqual(routerHeaders(), { Authorization: "Bearer secret-token" });
   setRouterToken("   ");
   assert.deepEqual(routerHeaders(), {});
+});
+
+test("a model the account cannot use is a model failure, not a provider failure", () => {
+  for (const error of [
+    '404 copilot:fable-5.2: Execution failed: Model "claude-fable-5.2" is not available.',
+    "404 model_not_found",
+  ]) {
+    const failure = inferFailureFromRuntime({ success: false, error });
+    assert.deepEqual([failure.httpStatus, failure.errorType], [404, "model_not_found"], error);
+  }
+  assert.equal(inferFailureFromRuntime({ success: false, error: "503 service unavailable" }).errorType, "server");
+});
+
+const turn = (decisionId: string, runId?: string) =>
+  ({ decisionId, runId, selectedModel: "lab/a", selectedProvider: "lab" }) as any;
+
+test("a run that never ended does not pass its place on to later turns", () => {
+  resetInMemoryRoutingState();
+  enqueuePendingOutcome("s", turn("lost", "run-1"));
+  enqueuePendingOutcome("s", turn("second", "run-2"));
+  enqueuePendingOutcome("s", turn("third", "run-3"));
+  assert.equal(peekPendingOutcome("s", "run-2")?.decisionId, "second");
+  assert.equal(shiftPendingOutcome("s", "run-2")?.decisionId, "second");
+  assert.equal(shiftPendingOutcome("s", "run-3")?.decisionId, "third");
+  assert.equal(shiftPendingOutcome("s", "run-1"), undefined);
+});
+
+test("a run that was not routed takes no other turn's place", () => {
+  resetInMemoryRoutingState();
+  enqueuePendingOutcome("s", turn("first", "run-1"));
+  assert.equal(shiftPendingOutcome("s", "run-1")?.decisionId, "first");
+  enqueuePendingOutcome("s", turn("waiting", "run-2"));
+  assert.equal(shiftPendingOutcome("s", "heartbeat"), undefined);
+  assert.equal(shiftPendingOutcome("s", "run-2")?.decisionId, "waiting");
+});
+
+test("without usable run ids, results follow the order of the turns", () => {
+  resetInMemoryRoutingState();
+  for (const id of ["a", "b"]) enqueuePendingOutcome("s", turn(id));
+  assert.equal(shiftPendingOutcome("s")?.decisionId, "a");
+  assert.equal(shiftPendingOutcome("s", "run-9")?.decisionId, "b");
+  enqueuePendingOutcome("s", turn("c", "id-from-one-hook"));
+  assert.equal(shiftPendingOutcome("s", "id-from-the-other")?.decisionId, "c");
+});
+
+test("only sessions of an A2A agent name one", () => {
+  assert.equal(a2aPeer("agent:main:a2a:default:direct:Lampo:ctx-1"), "lampo");
+  assert.equal(a2aPeer("agent:main:telegram:direct:123"), undefined);
+  assert.equal(a2aPeer("agent:main:telegram:default:direct:lampo"), undefined);
+  assert.equal(a2aPeer(undefined), undefined);
 });

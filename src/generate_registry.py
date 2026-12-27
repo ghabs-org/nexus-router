@@ -8,11 +8,11 @@ Generate normalized model registry from:
 
 Output: generated/models.json
 
-Only models OpenClaw is configured to use are included; OpenClaw refuses to
-run the rest. That means the catalog tag "configured" and, when the catalog
-carries it (scripts/refresh_catalog.py adds it), a match in OpenClaw's
-agents.defaults.modelPolicy.allow ("modelPolicyAllow"): some built-in models
-are tagged "configured" without being allowed.
+Default to catalog rows tagged "configured" and respect OpenClaw's
+agents.defaults.modelPolicy.allow ("modelPolicyAllow") when present. OpenClaw
+can publish selectable wildcard matches without the tag. Available, explicitly
+allowed models with real benchmark evidence are admitted automatically; exact
+IDs in include_unmarked_models can also opt in models still awaiting benchmarks.
 
 Flags:
   --only-configured       Include only models whose provider has auth=true
@@ -40,10 +40,10 @@ ROOT = Path(__file__).parent.parent
 
 try:
     from .paths import RAW_CATALOG_FILE as RAW_CATALOG, POLICIES_ROOT, REGISTRY_FILE as OUT_FILE, ensure_parent
-    from .db import load_benchmark_scores, load_outcome_counts, load_providers
+    from .db import load_benchmark_scores, load_outcome_counts, load_providers, provider_switched_off
 except ImportError:
     from paths import RAW_CATALOG_FILE as RAW_CATALOG, POLICIES_ROOT, REGISTRY_FILE as OUT_FILE, ensure_parent
-    from db import load_benchmark_scores, load_outcome_counts, load_providers
+    from db import load_benchmark_scores, load_outcome_counts, load_providers, provider_switched_off
 
 FAMILIES_FILE    = POLICIES_ROOT / "families.yaml"
 OVERRIDES_FILE   = POLICIES_ROOT / "overrides.yaml"
@@ -131,9 +131,15 @@ def _benchmark_entry_is_usable(entry: dict) -> bool:
     if not any(k in entry for k in ("coding", "review", "reasoning", "summarize", "fast", "cost", "eco", "context", "vision", "tools", "multilingual")):
         return False
     source = str(entry.get("_source") or "").strip()
-    if not source or source == "catalog-only":
+    if not source or source in {"catalog-only", "unknown"} or source.startswith("inherited:"):
         return False
     return True
+
+
+_CLI_PROXY_PROVIDERS = {"cli-proxy", "subscription"}
+_EFFORT_SUFFIX_PROVIDERS = {"cli-proxy", "subscription", "google-antigravity"}
+_CLI_PROXY_BACKENDS = {"cc", "codex", "agy", "copilot", "opencode"}
+_CLAUDE_SHORT_FAMILIES = ("opus", "sonnet", "haiku", "fable", "mythos")
 
 
 def _benchmark_model_signature(model_key: str) -> str:
@@ -145,24 +151,52 @@ def _benchmark_model_signature(model_key: str) -> str:
     Claude models can inherit public benchmark stats gathered through another
     provider.
     """
-    model = model_key.split("/", 1)[-1].lower()
+    provider, sep, tail = model_key.partition("/")
+    provider_lower = provider.lower() if sep else ""
+    model = (tail if sep else provider).lower()
+    if provider_lower in _CLI_PROXY_PROVIDERS and ":" in model:
+        backend, rest = model.split(":", 1)
+        if backend in _CLI_PROXY_BACKENDS:
+            model = rest
+            model = re.sub(r":(low|medium|high|xhigh|max)$", "", model)
+            if model.endswith("-free"):
+                model = model[:-5]
     if model.startswith("anthropic."):
         model = model.removeprefix("anthropic.")
     vendor_prefixes = (
         "anthropic",
         "google",
         "openai",
+        "opencode",
         "qwen",
         "x-ai",
         "meta-llama",
+        "meta",
         "mistralai",
         "deepseek",
+        "moonshotai",
+        "minimaxai",
+        "minimax",
+        "stepfun-ai",
+        "stepfun",
+        "tencent",
+        "xiaomi",
+        "z-ai",
+        "nvidia",
+        "poolside",
     )
     for vendor in vendor_prefixes:
         for prefix in (f"{vendor}/", f"~{vendor}/"):
             if model.startswith(prefix):
                 model = model.removeprefix(prefix)
                 break
+    if provider_lower in _CLI_PROXY_PROVIDERS:
+        if model.startswith("gem-"):
+            model = "gemini-" + model[4:]
+        elif any(model.startswith(f"{fam}-") for fam in _CLAUDE_SHORT_FAMILIES):
+            model = "claude-" + model
+    if provider_lower in _EFFORT_SUFFIX_PROVIDERS:
+        model = re.sub(r"-(low|medium|high)$", "", model)
     model = re.sub(r"-v1(?::0)?$", "", model)
     model = re.sub(r"-202[0-9]{5}$", "", model)
     return model.replace(".", "-").replace(":thinking", "")
@@ -289,7 +323,8 @@ def resolve_scores(
     for k, v in bench_entry.items():
         if k in defaults:
             defaults[k] = v
-            source_name = bench_entry.get('_source', 'unknown')
+            dimension_sources = (bench_entry.get("_metadata") or {}).get("dimension_sources") or {}
+            source_name = "+".join(dimension_sources.get(k) or []) or bench_entry.get('_source', 'unknown')
             if bench_key_used == f"{provider}/{model_id}":
                 source[k] = f"benchmark:{source_name}"
             else:
@@ -313,10 +348,7 @@ def _gemini_cli_enabled() -> bool:
         control = load_providers(["google-gemini-cli"]).get("google-gemini-cli") or {}
     except Exception:
         return False
-    if not bool(control.get("enabled", 0)):
-        return False
-    status = str(control.get("status") or "enabled").lower()
-    if status in {"disabled", "maintenance"}:
+    if not control or provider_switched_off(control):
         return False
     auth = str(control.get("auth_status") or "unknown").lower()
     return auth not in {"missing", "expired"}
@@ -371,7 +403,10 @@ def normalize(
     configured_only: bool = False,
 ) -> list[dict]:
     models = []
-    allow = raw.get("modelPolicyAllow") if configured_only else None
+    # A tag-less catalog (or --include-unconfigured) never revokes an explicit
+    # OpenClaw allowlist. Discovery and benchmark evidence grant no access.
+    allow = raw.get("modelPolicyAllow")
+    include_unmarked = set(overrides.get("include_unmarked_models") or [])
     raw_models = _expand_cli_backed_entries(raw.get("models", []))
     for entry in raw_models:
         key = entry.get("key", "")
@@ -383,10 +418,19 @@ def normalize(
         # Provider filter
         if only_providers and provider not in only_providers:
             continue
-
-        # Allowlist filter: OpenClaw tags the models it is configured to use
-        if configured_only and not (_is_configured(entry) and _is_allowed(key, allow)):
+        if not _is_allowed(key, allow):
             continue
+
+        if configured_only:
+            # A published benchmark needs no hand-maintained per-model opt-in,
+            # but can never grant provider access or widen OpenClaw's allowlist.
+            benchmarked = bool(_canonical_benchmark_keys(provider, model_id, benchmarks.get("models") or {}))
+            selected_untagged = (
+                bool(allow) and entry.get("available") is True
+                and (key in include_unmarked or benchmarked)
+            )
+            if not _is_allowed(key, allow) or not (_is_configured(entry) or selected_untagged):
+                continue
 
         input_modalities = _input_modalities(entry.get("input"))
         features = {
@@ -504,7 +548,7 @@ def main():
     configured_only = not args.include_unconfigured
     if configured_only:
         if any(_is_configured(m) for m in raw.get("models", [])):
-            print("Allowlist filter: skipping models without OpenClaw's 'configured' tag")
+            print("Allowlist filter: configured models plus explicitly included, available untagged models")
             if raw.get("modelPolicyAllow"):
                 print(f"  and models outside its {len(raw['modelPolicyAllow'])}-entry modelPolicy.allow")
         else:

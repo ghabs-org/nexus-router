@@ -13,9 +13,12 @@ Returns:
 """
 
 from datetime import datetime, timedelta, timezone
+import math
+import re
 from typing import Optional
 
 from .types import ClassifierOutput, ModelScore, ProviderHealth
+from .quota_policy import compute_quota_aware_score, resolve_config as resolve_quota_config
 
 # ── Scoring weights (can be overridden from routing.yaml) ────────────────────
 DEFAULT_WEIGHTS = {
@@ -70,7 +73,7 @@ COST_PROFILE_WEIGHT = {
     "eco":      {"eco": 0.45, "cost": 0.20, "task_fit": 0.15, "health": 0.10, "preference": 0.05, "learned": 0.05, "speed": 0.00},
 }
 
-# Route modes where routing.yaml decides the order instead of the composite score.
+# Default modes rank task benchmarks first; policy lists are fallback priors.
 # "off" is shadow-only and must predict what "auto" would do.
 POLICY_ORDERED_MODES = {"", "auto", "balanced", "off"}
 
@@ -88,6 +91,9 @@ TASK_OBJECTIVE_WEIGHTS = {
     "default": {"quality": 0.42, "latency": 0.18, "reliability": 0.22, "cost": 0.18},
 }
 
+TURN_LATENCY_MIN_SAMPLES = 3
+TURN_LATENCY_PRIOR_SAMPLES = 3
+
 LATENCY_OBJECTIVE_FRESH_MINUTES = 30
 LATENCY_OBJECTIVE_STALE_HOURS = 24
 
@@ -104,6 +110,9 @@ def score_models(
     route_mode: Optional[str] = None,
     free_only: bool = False,
     cooling_models: Optional[set[str]] = None,
+    quota_awareness: Optional[dict] = None,
+    now: Optional[datetime] = None,
+    low_quality_tolerance: float = 0.0,
 ) -> list[ModelScore]:
     """
     Score all candidate models and return a ranked list.
@@ -115,6 +124,8 @@ def score_models(
         learned_stats:   Dict of model_id → stats from DB
         policy_weights:  Optional weight override (from routing.yaml)
         routing_policy:  Optional routing policy dict (for preference ordering)
+        low_quality_tolerance: On low-complexity turns, models this close to the best
+                         task benchmark tie on quality and rank by composite score
 
     Returns:
         List of ModelScore sorted by total_score descending.
@@ -129,14 +140,15 @@ def score_models(
     task_dim = TASK_TO_DIMENSION.get(classifier.task_type, "reasoning")
     score_mechanisms_base = [weight_source]
     preference_order = _build_preference_order(classifier.task_type, routing_policy)
-    # Default modes follow the policy order. Explicit modes (fast/eco/free/
-    # reasoning) keep scoring across the catalog because the user opted in.
+    benchmark_mode = not free_only and (route_mode or "").strip().lower() in POLICY_ORDERED_MODES
+    # Explicit modes (fast/eco/free/reasoning) keep their chosen objectives.
     # An unavailable preferred provider must not suppress healthy alternatives.
     policy_ordered = (
         not free_only
         and (route_mode or "").strip().lower() in POLICY_ORDERED_MODES
         and any(
             m["id"] in preference_order and m.get("availability", {}).get("authed", False)
+            and m.get("availability", {}).get("available") is not False
             and (
                 provider_health[m["provider"]].health_score
                 if m["provider"] in provider_health else 0.85
@@ -158,6 +170,8 @@ def score_models(
     }
     _policy_preference_cfg = ((routing_policy or {}).get("feedback", {}) or {}).get("model_preference", {}) or {}
     preference_cfg = {**_preference_defaults, **{k: v for k, v in _policy_preference_cfg.items() if v is not None}}
+    qa_cfg = resolve_quota_config(quota_awareness)
+    qa_enabled = bool(qa_cfg["enabled"])
 
     eligible  = []
     excluded  = []
@@ -168,6 +182,7 @@ def score_models(
         scores_raw = model_dict.get("scores", {})
         features  = model_dict.get("features", {})
         avail     = model_dict.get("availability", {})
+        benchmark = _task_benchmark(model_dict, classifier.task_type)
 
         # ── Hard exclusions ──────────────────────────────────────────────────
 
@@ -181,6 +196,15 @@ def score_models(
             ))
             continue
 
+        if avail.get("available") is False:
+            excluded.append(ModelScore(
+                model_id=model_id, provider=provider,
+                total_score=0.0, task_fit=0.0, health=0.0,
+                preference=0.0, learned=0.0, cost=0.0, speed=0.0,
+                excluded=True, exclusion_reason="not_available",
+            ))
+            continue
+
         # Free filter: only allow models explicitly marked free.
         if free_only and features.get("is_free") is not True:
             excluded.append(ModelScore(
@@ -191,7 +215,7 @@ def score_models(
             ))
             continue
 
-        if policy_ordered and model_id not in preference_order:
+        if policy_ordered and model_id not in preference_order and benchmark is None:
             excluded.append(ModelScore(
                 model_id=model_id, provider=provider,
                 total_score=0.0, task_fit=0.0, health=0.0,
@@ -265,6 +289,14 @@ def score_models(
         # Provider health hard cutoff
         ph = provider_health.get(provider)
         health_score = ph.health_score if ph else 0.85  # assume reasonable if no data
+        if ph is not None and not ph.allow_primary and not ph.allow_fallback:
+            excluded.append(ModelScore(
+                model_id=model_id, provider=provider,
+                total_score=0.0, task_fit=0.0, health=health_score,
+                preference=0.0, learned=0.0, cost=0.0, speed=0.0,
+                excluded=True, exclusion_reason="provider_disallowed",
+            ))
+            continue
         if health_score < HEALTH_HARD_CUTOFF:
             excluded.append(ModelScore(
                 model_id=model_id, provider=provider,
@@ -300,6 +332,7 @@ def score_models(
             classifier.task_type,
             learned_stats,
             preference_cfg,
+            now,
         )
         learned = round(max(0.0, min(1.0, learned + model_preference_bump)), 4)
 
@@ -364,7 +397,13 @@ def score_models(
             + eco_score * weights["eco"]
         )
 
-        latency_component = _latency_objective_score(ph)
+        latency_component = _latency_objective_score(ph, now)
+        turn_latency = _turn_latency_score(model_id, classifier.task_type, learned_stats)
+        if turn_latency is not None:
+            observed, samples, median_ms = turn_latency
+            # Recorded turn times on this task outweigh the provider probe as they accumulate.
+            weight = samples / (samples + TURN_LATENCY_PRIOR_SAMPLES)
+            latency_component = round(weight * observed + (1.0 - weight) * latency_component, 4)
         objective_weights = _task_objective_weights(classifier.task_type)
         quality_component = _quality_component(classifier.task_type, task_fit, scores_raw)
         reliability_component = min(1.0, max(0.0, (health + learned) / 2.0))
@@ -387,6 +426,8 @@ def score_models(
             "speed": round(float(speed_score), 4),
             "eco": round(float(eco_score), 4),
             "latency_objective": round(float(latency_component), 4),
+            **({"turn_latency_s": round(turn_latency[2] / 1000.0, 1), "turn_latency_samples": turn_latency[1]}
+               if turn_latency is not None else {}),
             "quality_objective": round(float(quality_component), 4),
             "reliability_objective": round(float(reliability_component), 4),
             "quota_penalty": round(float(quota_penalty), 4),
@@ -430,6 +471,25 @@ def score_models(
                 quota_penalty=quota_penalty,
             )
 
+        quota_explanation = None
+        score_mechanisms = list(score_mechanisms_base)
+        if qa_enabled:
+            expected_quality = benchmark[0] if benchmark is not None else quality_component
+            total, quota_explanation = compute_quota_aware_score(
+                model_id=model_id,
+                provider=provider,
+                expected_quality=expected_quality,
+                reliability=reliability_component,
+                provider_health=ph,
+                fallback_cost_score=cost_score,
+                now=now,
+                cfg=qa_cfg,
+            )
+            component_scores["quota_score"] = quota_explanation["quota_score"]
+            component_scores["marginal_cost_score"] = quota_explanation["marginal_cost_score"]
+            component_scores["quota_aware_score"] = total
+            score_mechanisms.append("quota_awareness")
+
         eligible.append(ModelScore(
             model_id=model_id,
             provider=provider,
@@ -447,18 +507,117 @@ def score_models(
             eco=round(eco_score, 4),
             component_scores=component_scores,
             component_contributions=component_contributions,
-            score_mechanisms=list(score_mechanisms_base),
+            score_mechanisms=score_mechanisms,
+            benchmark_score=benchmark[0] if benchmark else None,
+            benchmark_dimension=benchmark[1] if benchmark else None,
+            benchmark_source=benchmark[2] if benchmark else None,
+            quota_explanation=quota_explanation,
         ))
 
     # Sort eligible descending by total score
     eligible.sort(key=lambda x: x.total_score, reverse=True)
-    if policy_ordered:
-        # Policy order wins; a provider with exhausted quota drops to the back.
+    if benchmark_mode and any(s.benchmark_score is not None for s in eligible):
+        # Reject unbenchmarked models even when routing.yaml has no static
+        # candidate list for this task; listed candidates remain allowed.
+        kept = []
+        for s in eligible:
+            if s.benchmark_score is None and s.model_id not in preference_order:
+                excluded.append(ModelScore(
+                    model_id=s.model_id, provider=s.provider,
+                    total_score=0.0, task_fit=0.0, health=0.0,
+                    preference=0.0, learned=0.0, cost=0.0, speed=0.0,
+                    excluded=True, exclusion_reason="no_task_benchmark",
+                ))
+            else:
+                kept.append(s)
+        eligible = kept
+        if qa_enabled:
+            eligible.sort(key=lambda s: (
+                not (s.quota_explanation or {}).get("allow_primary", True),
+                (s.component_scores or {}).get("quota_penalty", 0.0) >= 1.0,
+                -s.total_score,
+                -(s.benchmark_score if s.benchmark_score is not None else -1.0),
+                s.model_id,
+            ))
+        else:
+            best = max(s.benchmark_score for s in eligible if s.benchmark_score is not None)
+            band = low_quality_tolerance if classifier.complexity == "low" else 0.0
+
+            def _evidence(s: ModelScore) -> float:
+                if s.benchmark_score is None:
+                    return -1.0
+                return best if band > 0 and s.benchmark_score >= best - band else s.benchmark_score
+
+            if band > 0:
+                for score in eligible:
+                    if score.benchmark_score is not None and best - band <= score.benchmark_score < best:
+                        score.score_mechanisms.append("low_complexity_band")
+            # Published task evidence beats static preference and cold-start priors.
+            # All hard exclusions above still apply; exhausted quota drops to the back.
+            eligible.sort(key=lambda s: (
+                (s.component_scores or {}).get("quota_penalty", 0.0) >= 1.0,
+                -_evidence(s),
+                -s.total_score,
+                s.model_id,
+            ))
+        for score in eligible:
+            score.score_mechanisms.append("benchmark_priority")
+    elif qa_enabled:
+        eligible.sort(key=lambda s: (
+            not (s.quota_explanation or {}).get("allow_primary", True),
+            (s.component_scores or {}).get("quota_penalty", 0.0) >= 1.0,
+            -s.total_score,
+            s.model_id,
+        ))
+    elif policy_ordered:
+        # With no usable task benchmark, keep the existing policy fallback.
         eligible.sort(key=lambda x: (
-            (x.component_scores or {}).get("quota_penalty", 0.0) <= -1.0,
+            (x.component_scores or {}).get("quota_penalty", 0.0) >= 1.0,
             preference_order.index(x.model_id),
         ))
     return eligible + excluded
+
+
+def _task_benchmark(model: dict, task_type: str) -> Optional[tuple[float, str, str]]:
+    """Measured task evidence, never a family/manual/catalog-only prior.
+
+    Window size and image support are eligibility facts, not quality evals;
+    use reasoning evidence when those tasks lack a direct benchmark.
+    """
+    dimension = TASK_TO_DIMENSION.get(task_type, "reasoning")
+    dimensions = [dimension]
+    if task_type in {"long_context", "vision"}:
+        dimensions.append("reasoning")
+    for dim in dimensions:
+        value = (model.get("scores") or {}).get(dim)
+        source = str((model.get("scoreSource") or {}).get(dim) or "")
+        # A derived label alone is not evidence: validate its measured inputs.
+        required = ()
+        if "derived:benchmark_coding_reasoning" in source:
+            required = ("coding", "reasoning")
+        elif "derived:benchmark_reasoning" in source:
+            required = ("reasoning",)
+        sources = model.get("scoreSource") or {}
+        derived = bool(required) and all(_has_benchmark_publisher(str(sources.get(d) or "")) for d in required)
+        if not (_has_benchmark_publisher(source) or derived):
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if math.isfinite(value) and 0.0 <= value <= 1.0:
+            return float(value), dim, source
+    return None
+
+
+def _has_benchmark_publisher(source: str) -> bool:
+    """Unwrap same-model/twin provenance and reject synthetic/unknown donors."""
+    measured = re.search(r"(?:^|:)benchmark(-inherited)?:", source)
+    if not measured:
+        return False
+    publisher = source[measured.end():]
+    if measured.group(1):
+        publisher = publisher.rsplit(":", 1)[-1]
+    return any(p and p not in {"catalog-only", "unknown"} and ":" not in p
+               for p in publisher.split("+"))
 
 
 def _task_objective_weights(task_type: str) -> dict[str, float]:
@@ -482,7 +641,23 @@ def _quality_component(task_type: str, task_fit: float, scores_raw: dict) -> flo
     return min(1.0, max(0.0, task_fit))
 
 
-def _latency_objective_score(provider_health: Optional[ProviderHealth]) -> float:
+def _turn_latency_score(model_id: str, task_type: str, learned_stats: dict) -> Optional[tuple[float, int, float]]:
+    """(score, samples, median ms) from this model's recorded turns on this task, if enough.
+
+    Relative to the task's typical turn: as long as usual scores 0.5, half as long
+    0.67, twice as long 0.33, so long agentic task types are not counted as slow.
+    """
+    entry = ((learned_stats.get(model_id) or {}).get("turn_latency") or {}).get(task_type)
+    if not isinstance(entry, dict) or int(entry.get("samples") or 0) < TURN_LATENCY_MIN_SAMPLES:
+        return None
+    median_ms = float(entry.get("median_ms") or 0.0)
+    task_median_ms = float(entry.get("task_median_ms") or 0.0)
+    if median_ms <= 0 or task_median_ms <= 0:
+        return None
+    return round(1.0 / (1.0 + median_ms / task_median_ms), 4), int(entry["samples"]), median_ms
+
+
+def _latency_objective_score(provider_health: Optional[ProviderHealth], now: Optional[datetime] = None) -> float:
     if not provider_health:
         return 0.55
 
@@ -499,7 +674,7 @@ def _latency_objective_score(provider_health: Optional[ProviderHealth]) -> float
     if freshness_source:
         try:
             seen_at = datetime.fromisoformat(freshness_source)
-            age = datetime.now(timezone.utc) - seen_at
+            age = (now or datetime.now(timezone.utc)) - seen_at
             if age > timedelta(hours=LATENCY_OBJECTIVE_STALE_HOURS):
                 return 0.35
             if age > timedelta(minutes=LATENCY_OBJECTIVE_FRESH_MINUTES):
@@ -727,6 +902,7 @@ def _model_preference_bump(
     task_type: str,
     learned_stats: dict[str, dict],
     preference_cfg: dict,
+    now: Optional[datetime] = None,
 ) -> tuple[float, dict[str, object]]:
     # Feedback is always enabled; preference_cfg always has 'enabled': True from score_models.
     # Guard: if somehow called with an empty/disabled cfg, apply sensible defaults.
@@ -757,7 +933,7 @@ def _model_preference_bump(
     if last_feedback_at is None:
         decay_factor = 1.0
     else:
-        age_days = max(0.0, (datetime.now(timezone.utc) - last_feedback_at).total_seconds() / 86400.0)
+        age_days = max(0.0, ((now or datetime.now(timezone.utc)) - last_feedback_at).total_seconds() / 86400.0)
         decay_factor = max(0.0, 1.0 - min(age_days / decay_days, 1.0))
 
     sample_factor = min(1.0, samples / max(min_samples * 3, 1))

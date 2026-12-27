@@ -97,9 +97,12 @@ Before each attempt the proxy consults SQLite enablement, role controls, health,
 and cooldown. 429s use the existing escalating circuit; server errors/529s and
 transport timeouts open a 60-second DB cooldown. Expired transient circuits can
 be tried again, while disabled/auth-expired/quota-exhausted providers remain
-blocked. Failover is permitted before response headers are sent. A failure after
+blocked. An exhausted quota ends at its known reset time, after a successful answer, or
+after 24 hours when no reset time is known. A plain 429 only starts a cooldown. Failover is permitted before response headers are sent. A failure after
 streaming starts closes that response and records health without replaying text
-or tool calls against another provider.
+or tool calls against another provider. `cli_proxy.request_deadline_seconds` (off by
+default) limits the total time to the first answer bytes over all attempts; see
+[`docs/shared-infrastructure.md`](docs/shared-infrastructure.md).
 
 A per-model breaker sits under the provider circuit: 5xx, transport timeouts and
 404 (unknown model) count against `provider:model` for its call category, and
@@ -116,11 +119,18 @@ still come first; client hang-ups (recorded as 499) are left out. Default `stati
 `POST /v1/messages/count_tokens` goes to the first healthy Messages-native target of
 the request's category (the pin first), else 404 so Claude Code estimates locally.
 
-**Subscription backends.** [llm-cli-proxy](../llm-cli-proxy) runs the local
-claude/codex/agy/copilot/opencode logins behind Chat Completions on `:8811`. Add it
-as a keyless provider (`subscription`, commented in `routing.yaml`) and route to
-targets such as `subscription:cc:sonnet`; enable its `providers` row like `local`
-above. Limits: chat only, so Messages turns with images or thinking cannot convert
+**Subscription fallback.** The host [llm-cli-proxy](../llm-cli-proxy) service
+offers Claude Sonnet and Antigravity Gemini 4 Neon Low. Docker mounts the private
+socket directory read-only at `/run/llm-cli-proxy`. The `subscription` upstream
+uses HTTP over that socket. Its .invalid hostname identifies the transport and
+requires no DNS entry. Put the matching `LLM_CLI_PROXY_KEY` in the protected
+`deploy/.env` file before recreating the router. Enable provider
+`subscription` in SQLite with `allow_primary=0` and `allow_fallback=1`.
+Check `/v1/nexus/cli-status` for the provider controls, health and order.
+Both models share provider-level health and rate-limit cooldowns.
+The advisory `/route` scoring registry is separate.
+
+Limits: chat only, so Messages turns with images or thinking cannot convert
 to it (mostly housekeeping/worker and Codex chat); streaming is simulated
 (keepalives, then the whole answer); tools are emulated in the prompt; a usage
 limit hit after its keepalive commit cannot fail over. llm-cli-proxy ignores
@@ -161,9 +171,34 @@ does not establish that TCP binding or a live CLI attachment works.
 - **Model cooldowns:** a failed `/outcome` counts against the decision's model on its
   effective task type (a fallback outcome counts against the primary and is credited
   to the fallback); cooling models are excluded as `model_cooldown`.
+  A model that fails hours apart never fills that window, so `cooldowns.repeat_failures`
+  (5) failed turns in a row, over all task types, also block it for `repeat_block_seconds`
+  (one hour). Each failed retry doubles the block, up to `repeat_block_max_seconds` (a
+  day); a success clears it. Blocked models are still used when nothing else is eligible.
+- **Who gets the credit:** after a fallback, `/outcome` counts the turn for
+  `fallback_model` (a full `provider/model` id) and a failure for the selected model.
+  Send `selected_skipped: true` when the selected model never ran, as the plugin does
+  for shadow picks and for models it swaps out after a recent failure.
 - **A/B experiments:** `experiment:` in `routing.yaml` (commented example) deep-merges
   the chosen variant over `scoring:` for that call and tags the decision `policy_id`.
   Compare with `python scripts/policy_experiment_report.py --experiment <id>`.
+- **Correction memory** (`src/correction_memory.py`): a message that closely matches
+  messages labelled through feedback takes that task at once, before the next
+  classifier retrain. It needs a task the user picked (not only confirmations), 60%
+  agreement among matches, at least 3 words, and is skipped for short replies that
+  start by agreeing ("yes go ahead"), caller-given tasks, forced route modes and
+  image attachments. Such decisions carry `classifier_source: memory`, a reason line
+  and `explain.classifier.correction_memory`, and they stay out of unreviewed
+  training data. Replayed over this deployment's 663 labelled answers (April to
+  November 2026, each predicted from earlier feedback only), it fixed 16 tasks,
+  broke 4 and swapped 2 wrong tasks for other wrong ones. `NEXUS_ROUTER_CORRECTION_MEMORY=off`
+  disables it; `/diagnostics` shows `correction_memory` (examples, applied in 7 days).
+- **OpenClaw plugin health:** the plugin posts one record per direct-message turn
+  (whether its text arrived), feedback card and route call to `POST /plugin-events`,
+  never message text. `/diagnostics` → `openclaw_plugin` adds an alert, and a warning,
+  after 2 direct messages in a row arrive without their text (OpenClaw stopped calling
+  the plugin's `before_dispatch` hook; restarting the gateway fixes it) or 3 card or
+  route-call failures in a row. Nexus forwards each alert to Telegram once.
 
 ## Access, previews, caller catalogs, pricing, metrics
 
@@ -194,6 +229,30 @@ does not establish that TCP binding or a live CLI attachment works.
 - **Hot reload:** edits to `routing.yaml` (advisory policy and `cli_proxy`) and the
   registry apply without a restart; an invalid edit is logged and the last good
   config keeps serving. CLI pins whose target is no longer routed are dropped.
+
+### Benchmark-first Auto selection
+
+For advisory Auto/balanced routing (and its off/shadow prediction), published
+task benchmarks determine the ranking of eligible models. A newly discovered
+benchmark leader needs neither a hand-written `routing.*.candidates` entry nor
+local selection/outcome history. Policy candidates remain a fallback when no
+eligible model has measured task evidence; composite scores break benchmark
+ties. Exploration and cold-start priors cannot promote a lower benchmark over
+a higher one. Explicit fast/eco/free/reasoning modes keep their own objectives.
+
+Only evidence identified in `scoreSource` as benchmark-derived counts. Family
+priors, manual defaults, catalog-only rows and model version numbers do not.
+Review/summarization can use their documented benchmark-derived dimensions;
+vision/long-context use reasoning evidence when there is no direct task eval,
+after checking the required modality/window. `/route info` exposes the selected
+benchmark dimension, normalized score and source in each candidate's `benchmark`.
+
+Auth, the OpenClaw allowlist, availability, provider health, model cooldowns,
+negative-feedback exclusions and free-tier restrictions still apply. Exhausted
+providers fall behind usable alternatives. The regular catalog → benchmark →
+registry refresh makes new measured models eligible automatically; absent an
+actual benchmark, the router does not invent a score or borrow an earlier
+generation's result. This does not alter the separate CLI proxy's category routes.
 
 ## Philosophy
 - **Classify first** — a Nexus classifier agent determines task type
@@ -319,11 +378,19 @@ can take the input.
 
 ### Where model scores come from
 
-- Artificial Analysis: Intelligence Index → `reasoning`, Terminal-Bench Hard +
-  SciCode → `coding`. Scores are relative to the leaderboard leader, mapped
+- Artificial Analysis: Intelligence Index → `reasoning`, Terminal-Bench +
+  SciCode/FrontierCode → `coding`. Both the legacy flat payload and current
+  nested `release`/`scores` payload are supported. Where multiple reasoning
+  efforts describe one release, use its strongest coherent published variant,
+  not a last-row-wins or per-dimension mixture. Scores are relative to the leaderboard leader, mapped
   onto 0.5–1.0 (the range of the 0.70 default for models with no benchmark).
+- AA is the primary comparable quality leaderboard when present; other
+  publishers supply fallback dimensions. Extra source coverage must not dilute
+  one model's shared AA score by averaging it with raw-accuracy scales. The
+  publisher for each dimension is kept in benchmark DB metadata and the registry.
 - `review` and `summarize` have no public benchmark; they derive from
-  coding + reasoning and from reasoning.
+  coding + reasoning and from reasoning. Their measured inputs must have real
+  publisher provenance; an `unknown` source or catalog prior is not evidence.
 - Free endpoints (`nvidia/*`, OpenRouter `:free`) score `cost` 1.0; other
   models keep 0.70. List prices are not used: the paid models here run on
   subscriptions, where the quota penalty limits use.
@@ -363,8 +430,8 @@ python src/generate_registry.py
 ## Regenerate catalog
 
 The daily `nexus-router-benchmark-sync` job refreshes the catalog, the
-benchmarks and the registry, then restarts the router (it loads the registry
-once at startup). To do it by hand:
+benchmarks and the registry, then restarts the router. Registry and policy
+changes also hot-reload between calls. To do it by hand:
 
 ```bash
 python scripts/refresh_catalog.py   # add --dry-run to only show the diff
@@ -376,10 +443,14 @@ docker restart nexus-router-1
 partial: no models, the total halving, or a provider losing most of its models
 while its discovery reports a sign-in error. A provider that vanishes without a
 discovery outcome is treated as disabled in OpenClaw. It also stores OpenClaw's
-`agents.defaults.modelPolicy.allow` in the catalog. The registry includes only
-models OpenClaw is configured to use: tagged `configured` and matching that
-allowlist (some built-in models are tagged without being allowed). Pass
-`--include-unconfigured` to `generate_registry.py` to keep the rest.
+`agents.defaults.modelPolicy.allow` in the catalog. The registry keeps rows
+with the `configured` tag that match the allowlist when present. For a
+selectable wildcard match without the tag, real same-model benchmark evidence
+admits it automatically when the catalog marks it available and a nonempty
+OpenClaw allowlist explicitly permits it. `include_unmarked_models` in
+`policies/overrides.yaml` remains an exact-ID opt-in for models awaiting
+benchmarks; admission alone is not evidence of task quality. Do not
+use `--include-unconfigured` for a targeted production refresh.
 
 ## Local ModernBERT classifier
 
@@ -431,3 +502,23 @@ Fresh automatic tasks can opt into quality-gated estimated-cost ordering with
 short-lived cache hints. Explicit bounded escalation and feedback APIs are also
 available, including MCP escalation. `/dashboard` provides caller-scoped routing,
 usage and reservation visibility. See [setup, safety boundaries and verification](docs/gateway-controls.md).
+
+## Complexity, escalation and policy replay
+
+Opt-in flags let the core router, CLI proxy and gateway use a shared complexity signal
+and react to repeated failures. All are off by default. See
+[settings, bounds and limits](docs/complexity-and-escalation.md).
+
+`scripts/policy_replay.py` compares two routing policies on recorded inputs without
+calling models or writing to the router database. See
+[snapshots, report and thresholds](docs/policy-replay.md).
+
+## Router dashboard
+
+`/dashboard` on the router shows traffic, success, cost estimates, provider health and a
+searchable decision history without message text. See
+[definitions, privacy and access](docs/dashboard.md).
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

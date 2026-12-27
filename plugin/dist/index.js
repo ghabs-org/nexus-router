@@ -49,6 +49,59 @@ function setRouterToken(token) {
 function routerHeaders(extra = {}) {
     return routerToken ? { ...extra, Authorization: `Bearer ${routerToken}` } : { ...extra };
 }
+// ── Plugin health reports ─────────────────────────────────────────────────────
+// One short record per direct-message turn, feedback card and route call goes to
+// the router (POST /plugin-events), never message text. Its /diagnostics turns
+// failure streaks into warnings shown by /route doctor, Studio and Nexus alerts.
+const CAPTURE_CHECK_MAX_CHARS = 300;
+let pluginEventsUrl;
+const lastDirectTurnTextBySession = new Map();
+function setPluginEventsUrl(routerUrl) {
+    pluginEventsUrl = routerUrl ? `${routerUrl.replace(/\/+$/, "")}/plugin-events` : undefined;
+}
+function reportPluginEvent(kind, ok, detail, channel) {
+    if (!pluginEventsUrl)
+        return;
+    const body = JSON.stringify({ kind, ok, ...(channel ? { channel } : {}), ...(detail ? { detail } : {}) });
+    // Fire and forget: health reporting must never slow down or break a turn.
+    void fetch(pluginEventsUrl, {
+        method: "POST",
+        headers: routerHeaders({ "Content-Type": "application/json" }),
+        body,
+        signal: AbortSignal.timeout(3000),
+    }).catch(() => undefined);
+}
+function directMessageChannel(sessionKey) {
+    return /^agent:[^:]+:([a-z0-9_-]+):direct:/i.exec(sessionKey ?? "")?.[1]?.toLowerCase();
+}
+/** The A2A agent a session belongs to, from keys like `agent:main:a2a:default:direct:lampo:ctx-1`. */
+function a2aPeer(sessionKey) {
+    return /^agent:[^:]+:a2a:[^:]+:direct:([^:]+)/i.exec(sessionKey ?? "")?.[1]?.toLowerCase();
+}
+/**
+ * Whether a direct-message turn arrived with the user's text, or null when the turn
+ * says nothing about it. OpenClaw normally hands the text over in before_dispatch;
+ * when it stops calling that hook, fresh messages reach model resolution with only
+ * the compiled prompt. Retries repeat the previous prompt and continuations carry
+ * long compiled prompts, so neither counts as a message.
+ */
+function directTurnCapture(ctx, source, prompt, sourceTag) {
+    const sessionKey = String(ctx?.sessionKey ?? "");
+    if (ctx?.trigger !== "user" || !directMessageChannel(sessionKey))
+        return null;
+    if (sourceTag !== "user" && sourceTag !== "compiled")
+        return null;
+    const text = stripOpenClawMetadataEnvelope(prompt).trim();
+    if (source === "raw-user") {
+        lastDirectTurnTextBySession.set(sessionKey, text);
+        return true;
+    }
+    if (!text || text.length > CAPTURE_CHECK_MAX_CHARS || lastDirectTurnTextBySession.get(sessionKey) === text) {
+        return null;
+    }
+    lastDirectTurnTextBySession.set(sessionKey, text);
+    return false;
+}
 async function debugLog(line) {
     try {
         await appendFile("/tmp/nexus-router-hook.log", `${new Date().toISOString()} ${line}\n`);
@@ -57,7 +110,7 @@ async function debugLog(line) {
         // ignore debug logging failures
     }
 }
-async function routeRequest(url, prompt, costProfile, timeoutMs, routeMode, conversationContext, useLlmClassifier, sourceType, sourceTag, provenanceMode, freeFilter, experimentKey) {
+async function routeRequest(url, prompt, costProfile, timeoutMs, routeMode, conversationContext, useLlmClassifier, sourceType, sourceTag, provenanceMode, freeFilter, experimentKey, sessionKey) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -78,21 +131,29 @@ async function routeRequest(url, prompt, costProfile, timeoutMs, routeMode, conv
                 source_tag: sourceTag,
                 conversation_context: conversationContext,
                 use_llm_classifier: useLlmClassifier ?? false,
+                // Leave half of the request window for scoring, persistence, and transport.
+                classifier_budget_ms: Math.min(60_000, Math.floor(timeoutMs / 2)),
                 free_only: freeFilter ?? false,
                 // Stable A/B assignment per conversation (router `experiment` config).
                 experiment_key: experimentKey || undefined,
+                a2a_peer: a2aPeer(sessionKey),
             }),
             signal: controller.signal,
         });
         if (!res.ok) {
+            reportPluginEvent("route", false, `http_${res.status}`);
             return { decision: null, error: "http_error", status: res.status };
         }
-        return { decision: (await res.json()) };
+        const decision = (await res.json());
+        reportPluginEvent("route", true);
+        return { decision };
     }
     catch (error) {
         if (error?.name === "AbortError") {
+            reportPluginEvent("route", false, "timeout");
             return { decision: null, error: "timeout" };
         }
+        reportPluginEvent("route", false, "network_error");
         return { decision: null, error: "network_error" };
     }
     finally {
@@ -339,7 +400,7 @@ function resolveSenderIdFromContext(ctx, event) {
 function resolveFeedbackSender(ctx, event, sessionKey, conversationKey) {
     return (resolveSenderForSession(sessionKey)
         ?? resolveSenderForSession(ctx?.sessionKey)
-        ?? resolveSenderForConversation(conversationKey)
+        ?? resolveSenderForConversation(conversationKey ?? undefined)
         ?? (resolveSenderIdFromContext(ctx, event)
             ? { senderId: String(resolveSenderIdFromContext(ctx, event)), channelId: ctx?.channelId ? String(ctx.channelId) : undefined }
             : null));
@@ -483,6 +544,10 @@ function shouldSuppressFeedbackCardForText(messagePreview) {
     }
     return false;
 }
+// Agent peers and web chat also have sender ids, but no Telegram chat to send a card to.
+function isTelegramUserId(senderId) {
+    return /^(?:telegram:)?\d+$/.test(String(senderId ?? "").trim());
+}
 async function sendTelegramFeedbackCard(api, targetSenderId, decision, sourceTag, opts) {
     const sessionKey = opts?.sessionKey;
     if (sessionKey && isFeedbackSuppressed(sessionKey)) {
@@ -496,18 +561,25 @@ async function sendTelegramFeedbackCard(api, targetSenderId, decision, sourceTag
     if (shouldSuppressFeedbackCardForText(opts?.messagePreview)) {
         return false;
     }
-    const task = String(decision.task_type || "unknown");
+    if (!isTelegramUserId(targetSenderId)) {
+        await debugLog(`[feedback-card] skipped decision=${decisionId} reason=not_a_telegram_user`);
+        return false;
+    }
+    const rawTask = decision.explain?.classifier?.task_type;
+    const task = rawTask && rawTask !== "eco" ? rawTask : String(decision.task_type || "unknown");
     const model = String(decision.selected_model || "unknown");
     const classifierSource = String(decision.classifier_source || "").toLowerCase();
-    const confidence = (classifierSource === "fallback" || classifierSource === "heuristic")
-        ? "fallback"
-        : (Number.isFinite(decision.confidence) ? decision.confidence.toFixed(2) : "?");
+    const confidence = classifierSource === "memory"
+        ? "based on your feedback"
+        : (classifierSource === "fallback" || classifierSource === "heuristic")
+            ? "fallback"
+            : (Number.isFinite(decision.confidence) ? decision.confidence.toFixed(2) : "?");
     const shadowMode = Boolean(opts?.shadowMode);
     const actualModel = String(opts?.actualModel || "").trim();
     const excludedSummary = summarizeExcludedModels(decision.excluded_models, 2);
     const lines = shadowMode
         ? [
-            `🧭 shadow ${task} · proposed ${model} · conf ${confidence}`,
+            `🧭 shadow ${task} · proposed ${model} · ${classifierSource === "memory" ? "" : "conf "}${confidence}`,
             `Actual reply model: ${actualModel || "unknown"}`,
             ...(excludedSummary !== "none" ? [`Excluded: ${excludedSummary}`] : []),
             `Source: ${sourceTag}`,
@@ -519,6 +591,14 @@ async function sendTelegramFeedbackCard(api, targetSenderId, decision, sourceTag
             `Source: ${sourceTag}`,
             `Feedback?`,
         ];
+    const correction = classifierSource === "memory" ? decision.explain?.classifier?.correction_memory : undefined;
+    const originalTask = correction?.from_task;
+    const originalConfidence = correction?.from_confidence;
+    if (typeof originalTask === "string" && originalTask.trim()) {
+        const pct = Number.isFinite(originalConfidence) && originalConfidence >= 0 && originalConfidence <= 1
+            ? ` (${(100 * originalConfidence).toFixed(1)}%)` : "";
+        lines.splice(1, 0, `Classifier originally suggested: ${originalTask}${pct}`);
+    }
     const text = lines.join("\n");
     try {
         const telegram = api?.runtime?.telegram;
@@ -530,6 +610,7 @@ async function sendTelegramFeedbackCard(api, targetSenderId, decision, sourceTag
                     cfg: api?.config?.loadConfig?.(),
                 });
                 rememberFeedbackPrompt(decisionId);
+                reportPluginEvent("card", true, undefined, "telegram");
                 await debugLog(`[feedback-card] sent decision=${decisionId} to=${targetSenderId} message_id=${result?.messageId ?? "?"} via=telegram_runtime`);
                 return true;
             }
@@ -545,8 +626,11 @@ async function sendTelegramFeedbackCard(api, targetSenderId, decision, sourceTag
             selected_model: model,
             confidence: Number.isFinite(decision.confidence) ? decision.confidence : undefined,
             classifier_source: decision.classifier_source,
+            original_task: originalTask,
+            original_confidence: originalConfidence,
             excluded_models: decision.excluded_models,
             provenance_mode: shadowMode ? "shadow" : "route",
+            shadow_mode: shadowMode,
             actual_model: actualModel || undefined,
             source_channel: "telegram",
             source_message_preview: opts?.messagePreview,
@@ -569,19 +653,23 @@ async function sendTelegramFeedbackCard(api, targetSenderId, decision, sourceTag
             body: JSON.stringify(bridgePayload),
         });
         if (!bridgeRes.ok) {
+            reportPluginEvent("card", false, `bridge_http_${bridgeRes.status}`, "telegram");
             await debugLog(`[feedback-card] failed decision=${decisionId} to=${targetSenderId} error=bridge_http_${bridgeRes.status}`);
             return false;
         }
         const bridgeJson = await bridgeRes.json().catch(() => ({}));
         if (!bridgeJson?.ok) {
+            reportPluginEvent("card", false, "bridge_not_ok", "telegram");
             await debugLog(`[feedback-card] failed decision=${decisionId} to=${targetSenderId} error=bridge_not_ok`);
             return false;
         }
         rememberFeedbackPrompt(decisionId);
+        reportPluginEvent("card", true, undefined, "telegram");
         await debugLog(`[feedback-card] sent decision=${decisionId} to=${targetSenderId} via=bridge`);
         return true;
     }
     catch (error) {
+        reportPluginEvent("card", false, "bridge_unreachable", "telegram");
         await debugLog(`[feedback-card] failed decision=${decisionId} to=${targetSenderId} error=${error?.message ?? String(error)}`);
         return false;
     }
@@ -691,6 +779,7 @@ function resetInMemoryRoutingState() {
     recentLastDecisionByConversation.clear();
     recentLastDecisionByDecisionId.clear();
     pendingOutcomeQueueBySessionId.clear();
+    runIdsMatch = false;
     recentRouteCacheBySession.clear();
     recentSenderBySession.clear();
     recentSenderByConversation.clear();
@@ -699,6 +788,7 @@ function resetInMemoryRoutingState() {
     recentSlashCommandBySession.clear();
     recentStartupBySession.clear();
     recentFailedOverrides.clear();
+    lastDirectTurnTextBySession.clear();
     recentLastDecisionGlobal = null;
 }
 function buildFailedOverrideKeys(sessionKey, conversationKey, selectedModel, selectedProvider, scope = "both") {
@@ -720,7 +810,7 @@ function buildFailedOverrideKeys(sessionKey, conversationKey, selectedModel, sel
     return Array.from(keys);
 }
 function failedOverrideScopeForReason(reason) {
-    return reason === "timeout" ? "model" : "both";
+    return reason === "timeout" || reason === "model_not_found" ? "model" : "both";
 }
 function rememberFailedOverride(sessionKey, conversationKey, selectedModel, selectedProvider, reason) {
     const now = Date.now();
@@ -771,19 +861,6 @@ function toModelRef(provider, model) {
         return undefined;
     return provider && !model.startsWith(`${provider}/`) ? `${provider}/${model}` : model;
 }
-// A run on anything other than the configured default means the session has a
-// /model pin, or core is already walking its fallback chain. Either way the
-// router must not replace it: a pin disables fallbacks, so a bad pick is fatal.
-function hasExplicitModelSelection(config, ctx) {
-    if (!ctx?.modelProviderId || !ctx?.modelId)
-        return false;
-    const agent = (config?.agents?.list ?? []).find((a) => a?.id === ctx.agentId);
-    const configured = agent?.model ?? config?.agents?.defaults?.model;
-    const primary = typeof configured === "string" ? configured : configured?.primary;
-    if (typeof primary !== "string" || !primary)
-        return false;
-    return toModelRef(ctx.modelProviderId, ctx.modelId) !== primary;
-}
 // Only configured owners may use the before_dispatch shortcut; anyone else goes
 // through core's normal command authorization.
 function isConfiguredOwner(config, channel, senderId) {
@@ -803,6 +880,10 @@ function inferFailureFromRuntime(event) {
     const lowered = errorText.toLowerCase();
     if (event?.success) {
         return { shouldCooldownOverride: false };
+    }
+    // First, because the message quotes a model name that may contain any of the words below.
+    if (/\bmodel_not_found\b|\bmodel "[^"]+" is not available\b/.test(lowered)) {
+        return { httpStatus: 404, errorType: "model_not_found", shouldCooldownOverride: true };
     }
     if (lowered.includes("429") || lowered.includes("rate limit") || lowered.includes("too many requests") || lowered.includes("quota") || lowered.includes("capacity") || lowered.includes("no capacity available")) {
         const exhausted = lowered.includes("quota exceeded")
@@ -998,24 +1079,44 @@ function enqueuePendingOutcome(sessionId, pending) {
     queue.push(pending);
     pendingOutcomeQueueBySessionId.set(sessionId, queue);
 }
-function peekPendingOutcome(sessionId) {
-    const queue = pendingOutcomeQueueBySessionId.get(sessionId);
-    if (!queue?.length)
-        return undefined;
-    return queue[0];
+// Set once a run id has matched, so an OpenClaw version that sends different ids to the
+// two hooks still gets its outcomes by queue order.
+let runIdsMatch = false;
+/** The queued turn a finished or running agent run belongs to. */
+function findPendingOutcome(queue, runId) {
+    if (!runId)
+        return 0;
+    const index = queue.findIndex((pending) => pending.runId === runId);
+    if (index >= 0) {
+        runIdsMatch = true;
+        return index;
+    }
+    // This run was not routed: another turn's entry must not take its result.
+    return runIdsMatch && queue[0]?.runId ? -1 : 0;
 }
-function shiftPendingOutcome(sessionId) {
+function peekPendingOutcome(sessionId, runId) {
     const queue = pendingOutcomeQueueBySessionId.get(sessionId);
     if (!queue?.length)
         return undefined;
-    const first = queue.shift();
-    if (queue.length === 0) {
+    return queue[findPendingOutcome(queue, runId)];
+}
+/** Take the run's turn. Runs of one session follow each other, so older turns never ended. */
+function shiftPendingOutcome(sessionId, runId) {
+    const queue = pendingOutcomeQueueBySessionId.get(sessionId);
+    if (!queue?.length)
+        return undefined;
+    const index = findPendingOutcome(queue, runId);
+    if (index < 0)
+        return undefined;
+    const pending = queue[index];
+    const rest = queue.slice(index + 1);
+    if (rest.length === 0) {
         pendingOutcomeQueueBySessionId.delete(sessionId);
     }
     else {
-        pendingOutcomeQueueBySessionId.set(sessionId, queue);
+        pendingOutcomeQueueBySessionId.set(sessionId, rest);
     }
-    return first;
+    return pending;
 }
 function takeLastDecisionForConversation(conversationKey) {
     const entry = recentLastDecisionByConversation.get(conversationKey);
@@ -1441,13 +1542,16 @@ function shouldAutoEscalate(confidence) {
     return confidence < AUTO_ESCALATE_CONFIDENCE;
 }
 export const __testHelpers = {
+    enqueuePendingOutcome,
+    peekPendingOutcome,
+    shiftPendingOutcome,
+    a2aPeer,
     routerHeaders,
     setRouterToken,
     formatRouteInfo,
     formatDiagnostics,
     normalizeAgentEndEvent,
     toModelRef,
-    hasExplicitModelSelection,
     isConfiguredOwner,
     routeCommandLogLine,
     routeReplyLogLine,
@@ -1468,15 +1572,17 @@ export const __testHelpers = {
     chooseUnblockedFallback,
     shouldAutoEscalate,
     resetInMemoryRoutingState,
+    directTurnCapture,
 };
 export default definePluginEntry({
     id: "nexus-router",
     name: "Nexus Router",
     description: "Routes each chat turn to the best model via the Nexus Router service",
     register(api) {
-        const cfg = (api.config ?? {});
+        const cfg = (api.pluginConfig ?? api.config?.plugins?.entries?.["nexus-router"]?.config ?? {});
         const routerUrl = cfg.routerUrl ?? DEFAULT_URL;
         setRouterToken(cfg.routerToken);
+        setPluginEventsUrl(routerUrl);
         const enabled = cfg.enabled ?? true;
         const costProfile = cfg.costProfile ?? DEFAULT_COST;
         const debugMode = cfg.debugMode ?? false;
@@ -1498,6 +1604,9 @@ export default definePluginEntry({
         });
         const handleRouteCommand = async (ctx) => {
             const rawArgs = ctx.args?.trim() ?? "";
+            // Native registered commands bypass before_dispatch. Record receipt here
+            // as well, at the handler boundary, rather than inferring it from a reply.
+            await debugLog(routeCommandLogLine(ctx.channelId ?? ctx.channel, ctx.sessionKey, `/route${rawArgs ? ` ${rawArgs}` : ""}`));
             const loweredArgs = rawArgs.toLowerCase();
             const tokens = loweredArgs.split(/\s+/).filter(Boolean);
             const firstToken = tokens[0] ?? "";
@@ -1518,6 +1627,7 @@ export default definePluginEntry({
                 return { text: (suppressed ? '⛔ Feedback cards disabled for this session.' : '✅ Feedback cards enabled for this session.') + ` Current: ${currentState}.` };
             }
             if (!firstToken || firstToken === "help" || firstToken === "?") {
+                await debugLog(routeReplyLogLine(ctx.channelId ?? ctx.channel, ctx.sessionKey, "help", currentMode));
                 return { text: buildRouteHelpText(currentMode), interactive: buildRouteInteractiveReply(currentMode, "this conversation", modeResolution.freeFilter).interactive };
             }
             if (firstToken === "status") {
@@ -1549,6 +1659,7 @@ export default definePluginEntry({
                     fallbacks: last.fallbacks,
                     score: last.score,
                     reason: last.reason,
+                    explain: last.explain,
                     classifier_source: last.classifierSource,
                     reply_context_used: last.replyContextUsed,
                 };
@@ -1874,6 +1985,10 @@ export default definePluginEntry({
             const source = rawUserText ? "raw-user" : "compiled-prompt";
             const startupReason = source === "compiled-prompt" ? takeRecentStartupReason(ctx.sessionKey) : null;
             const sourceTag = buildSourceTag(ctx, source, routingText, startupReason);
+            const captured = directTurnCapture(ctx, source, prompt, sourceTag);
+            if (captured !== null) {
+                reportPluginEvent("message", captured, captured ? undefined : "uncaptured", directMessageChannel(ctx?.sessionKey));
+            }
             const modeResolution = await resolveRouteModeDetailsFromContext(api, ctx);
             const routeMode = modeResolution.mode;
             const freeFilter = Boolean(modeResolution.freeFilter);
@@ -1936,6 +2051,7 @@ export default definePluginEntry({
                     promptLen: routingText.length,
                     promptText: routingText,
                     replyContextUsed: shadowDecision.reply_context_used ?? Boolean(conversationContext.trim()),
+                    explain: shadowDecision.explain,
                     classifierSource: (shadowDecision.classifier_source ?? (shouldUseLlmClassifier ? "llm" : "heuristic")),
                     costProfile: firstPassCostProfile,
                     taskType: shadowDecision.task_type,
@@ -1952,24 +2068,18 @@ export default definePluginEntry({
                     autoEscalated: false,
                 };
                 rememberLastDecision(ctx.sessionKey, lastDecision);
-                if (ctx.sessionId && shadowDecision.decision_id) {
-                    enqueuePendingOutcome(ctx.sessionId, {
-                        decisionId: shadowDecision.decision_id,
-                        selectedModel: shadowDecision.selected_model,
-                        selectedProvider: shadowDecision.selected_provider,
-                        sessionKey: ctx.sessionKey,
-                        shadowMode: true,
-                        targetSenderId: resolveFeedbackSender(ctx, event, ctx.sessionKey ?? sessionRef, conversationKey)?.senderId,
-                    });
-                }
                 await debugLog(`[hook-result] source=${source} source_tag=${sourceTag} route=${routeMode} shadow decision=${shadowDecision.selected_model} task=${shadowDecision.task_type} confidence=${shadowDecision.confidence.toFixed(2)} score=${shadowDecision.score.toFixed(3)}`);
-                return;
-            }
-            if (hasExplicitModelSelection(api.config, ctx)) {
-                if (sessionRef) {
-                    recentRouteCacheBySession.set(sessionRef, { text: dedupeText, mode: routeMode, at: Date.now() });
-                }
-                await debugLog(`[hook-result] source=${source} source_tag=${sourceTag} route=${routeMode} bypassed reason=explicit-model model=${ctx.modelProviderId}/${ctx.modelId}`);
+                if (!ctx.sessionId || !shadowDecision.decision_id)
+                    return;
+                enqueuePendingOutcome(ctx.sessionId, {
+                    runId: ctx.runId,
+                    decisionId: shadowDecision.decision_id,
+                    selectedModel: shadowDecision.selected_model,
+                    selectedProvider: shadowDecision.selected_provider,
+                    sessionKey: ctx.sessionKey,
+                    shadowMode: true,
+                    targetSenderId: resolveFeedbackSender(ctx, event, ctx.sessionKey ?? sessionRef, conversationKey)?.senderId,
+                });
                 return;
             }
             // Bypass routing on startup only when no explicit mode was set (auto = default).
@@ -2027,6 +2137,7 @@ export default definePluginEntry({
                                     excluded_models: lastDecision.excludedModels,
                                     score: lastDecision.score,
                                     reason: lastDecision.reason,
+                                    explain: lastDecision.explain,
                                     classifier_source: lastDecision.classifierSource,
                                     reply_context_used: lastDecision.replyContextUsed,
                                 };
@@ -2057,7 +2168,7 @@ export default definePluginEntry({
             let finalMode = routeMode;
             let finalCostProfile = firstPassCostProfile;
             if (routeMode === "auto") {
-                const autoResult = await routeRequest(routerUrl, routingText, firstPassCostProfile, timeoutMs, routeMode, conversationContext, shouldUseLlmClassifier, source, sourceTag, "route", freeFilter, conversationKey ?? undefined);
+                const autoResult = await routeRequest(routerUrl, routingText, firstPassCostProfile, timeoutMs, routeMode, conversationContext, shouldUseLlmClassifier, source, sourceTag, "route", freeFilter, conversationKey ?? undefined, ctx?.sessionKey);
                 decision = autoResult.decision;
                 if (!decision) {
                     const failure = describeRouteRequestFailure(autoResult, timeoutMs);
@@ -2068,7 +2179,7 @@ export default definePluginEntry({
                 }
             }
             else {
-                const directResult = await routeRequest(routerUrl, routingText, firstPassCostProfile, timeoutMs, routeMode, conversationContext, shouldUseLlmClassifier, source, sourceTag, "route", freeFilter, conversationKey ?? undefined);
+                const directResult = await routeRequest(routerUrl, routingText, firstPassCostProfile, timeoutMs, routeMode, conversationContext, shouldUseLlmClassifier, source, sourceTag, "route", freeFilter, conversationKey ?? undefined, ctx?.sessionKey);
                 decision = directResult.decision;
                 if (!decision) {
                     const failure = describeRouteRequestFailure(directResult, timeoutMs);
@@ -2087,12 +2198,14 @@ export default definePluginEntry({
                     console.warn("[nexus-router] router unavailable, using default model");
                 return;
             }
+            let skippedModel;
             const blockedOverride = getFailedOverrideBlock(ctx.sessionKey ?? sessionRef, conversationKey, decision.selected_model, decision.selected_provider);
             if (blockedOverride) {
                 const fallbackModel = chooseUnblockedFallback(decision.fallbacks, ctx.sessionKey ?? sessionRef, conversationKey);
                 if (fallbackModel) {
                     const fallbackOverride = splitSelectedModelRef(fallbackModel);
                     await debugLog(`[hook-result] source=${source} source_tag=${sourceTag} route=${finalMode} blocked model=${decision.selected_model} fallback=${fallbackModel} reason=${blockedOverride.reason}`);
+                    skippedModel = decision.selected_model;
                     decision = {
                         ...decision,
                         selected_model: fallbackModel,
@@ -2123,7 +2236,7 @@ export default definePluginEntry({
                     sessionKey: ctx.sessionKey,
                 });
                 if (!sent) {
-                    await debugLog(`[feedback-card] failed decision=${decision.decision_id} sender=${sender?.senderId ?? "bridge_only"}`);
+                    await debugLog(`[feedback-card] not sent decision=${decision.decision_id} sender=${sender?.senderId ?? "bridge_only"}`);
                 }
             }
             const lastDecision = {
@@ -2136,6 +2249,7 @@ export default definePluginEntry({
                 promptLen: routingText.length,
                 promptText: routingText,
                 replyContextUsed: decision.reply_context_used ?? Boolean(conversationContext.trim()),
+                explain: decision.explain,
                 classifierSource: (decision.classifier_source ?? (shouldUseLlmClassifier ? "llm" : "heuristic")),
                 costProfile: finalCostProfile,
                 taskType: decision.task_type,
@@ -2163,9 +2277,11 @@ export default definePluginEntry({
             }
             if (ctx.sessionId && decision.decision_id) {
                 enqueuePendingOutcome(ctx.sessionId, {
+                    runId: ctx.runId,
                     decisionId: decision.decision_id,
                     selectedModel: decision.selected_model,
                     selectedProvider: decision.selected_provider,
+                    skippedModel,
                     sessionKey: ctx.sessionKey,
                 });
             }
@@ -2178,7 +2294,7 @@ export default definePluginEntry({
             return splitSelectedModelRef(decision.selected_model);
         });
         api.on("llm_output", async (event, ctx) => {
-            const pending = peekPendingOutcome(event.sessionId);
+            const pending = peekPendingOutcome(event.sessionId, event.runId ?? ctx?.runId);
             const byDecisionId = pending?.decisionId
                 ? recentLastDecisionByDecisionId.get(pending.decisionId)
                 : undefined;
@@ -2198,7 +2314,7 @@ export default definePluginEntry({
         });
         api.on("agent_end", async (rawEvent, ctx) => {
             const event = normalizeAgentEndEvent(rawEvent);
-            const pending = ctx.sessionId ? shiftPendingOutcome(ctx.sessionId) : undefined;
+            const pending = ctx.sessionId ? shiftPendingOutcome(ctx.sessionId, rawEvent?.runId ?? ctx.runId) : undefined;
             await debugLog(`[hook-agent-end] sessionId=${String(ctx?.sessionId ?? "none")} pending=${pending ? pending.decisionId : "none"}`);
             if (!pending)
                 return;
@@ -2216,14 +2332,14 @@ export default definePluginEntry({
                 const actualModel = last?.actualModel;
                 const actualProvider = last?.actualProvider;
                 const actualRef = toModelRef(actualProvider, actualModel);
-                const fallbackUsed = !!actualRef && actualRef !== pending.selectedModel;
+                const ranModel = actualRef ?? pending.selectedModel;
+                const fallbackUsed = ranModel !== (pending.skippedModel ?? pending.selectedModel);
                 const failure = inferFailureFromRuntime(event);
                 const outcomeProvider = actualProvider ?? pending.selectedProvider;
-                const outcomeModel = actualModel ?? pending.selectedModel;
                 const failedConversationKey = resolveConversationKeyForSession(pending.sessionKey)
                     ?? (pending.sessionKey ? buildConversationKeyFromContext({ sessionKey: pending.sessionKey }) : null);
                 if (failure.shouldCooldownOverride && !event.success) {
-                    rememberFailedOverride(pending.sessionKey ?? ctx.sessionKey, failedConversationKey, outcomeModel, outcomeProvider, failure.errorType ?? "unknown");
+                    rememberFailedOverride(pending.sessionKey ?? ctx.sessionKey, failedConversationKey, ranModel, outcomeProvider, failure.errorType ?? "unknown");
                 }
                 await fetch(`${routerUrl}/outcome`, {
                     method: "POST",
@@ -2233,7 +2349,9 @@ export default definePluginEntry({
                         success: event.success,
                         latency_ms: event.durationMs,
                         fallback_used: fallbackUsed,
-                        fallback_model: fallbackUsed ? actualModel : undefined,
+                        fallback_model: fallbackUsed ? ranModel : undefined,
+                        // The router's pick never ran, so this turn says nothing about it.
+                        selected_skipped: pending.shadowMode || (fallbackUsed && pending.skippedModel) ? true : undefined,
                         provider: outcomeProvider,
                         http_status: failure.httpStatus,
                         error_type: failure.errorType,
@@ -2259,9 +2377,10 @@ export default definePluginEntry({
                             fallbacks: decision.fallbacks,
                             score: decision.score,
                             reason: decision.reason,
+                            explain: decision.explain,
                             classifier_source: decision.classifierSource,
                             reply_context_used: decision.replyContextUsed,
-                        }, decision.sourceTag, { shadowMode: true, actualModel: outcomeModel, messagePreview: decision.promptText, sessionKey: pending.sessionKey ?? ctx.sessionKey });
+                        }, decision.sourceTag, { shadowMode: true, actualModel: actualModel ?? pending.selectedModel, messagePreview: decision.promptText, sessionKey: pending.sessionKey ?? ctx.sessionKey });
                         if (!sent) {
                             await debugLog(`[feedback-card] shadow failed decision=${pending.decisionId} sender=${sender?.senderId ?? "bridge_only"}`);
                         }

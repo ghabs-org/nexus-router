@@ -83,3 +83,22 @@ def estimate(
     input_rate, output_rate = rates(price, input_tokens)
     usd = (int(input_tokens or 0) * input_rate + int(output_tokens or 0) * output_rate) / 1e6
     return round(usd, 8), "tariff"
+
+
+def marginal_cost_score(
+    model_id: Optional[str],
+    provider: Optional[str],
+    fallback_cost_score: float = 0.65,
+) -> tuple[float, str, Optional[float]]:
+    """Return (score in (0, 1], source, blended_usd_per_mtok) for ranking."""
+    if provider and provider in pricing_table()["subscription_providers"]:
+        return 1.0, "subscription", 0.0
+    price = tariff(model_id or "")
+    if price is None and provider and model_id and "/" not in model_id:
+        price = tariff(f"{provider}/{model_id}")
+    if price is not None:
+        blended = 0.75 * price["input_per_mtok"] + 0.25 * price["output_per_mtok"]
+        score = round(1.0 / (1.0 + max(0.0, blended) / 5.0), 4)
+        return score, "tariff", round(blended, 6)
+    clamped = round(max(0.0, min(1.0, float(fallback_cost_score))), 4)
+    return clamped, "proxy", None

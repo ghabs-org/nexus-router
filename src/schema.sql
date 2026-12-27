@@ -177,6 +177,8 @@ CREATE TABLE IF NOT EXISTS provider_health_state (
   auth                       TEXT,
   quota                      TEXT,
   quota_remaining_ratio      REAL,
+  quota_reset_at             TEXT,
+  quota_updated_at           TEXT,
   recent_error_rate          REAL DEFAULT 0,
   rate_limit_risk            REAL DEFAULT 0,
   consecutive_rate_limits    INTEGER DEFAULT 0,
@@ -207,6 +209,8 @@ CREATE TABLE IF NOT EXISTS providers (
   auth_status                TEXT DEFAULT 'unknown',
   quota_status               TEXT DEFAULT 'unknown',
   quota_remaining_ratio      REAL,
+  quota_reset_at             TEXT,
+  quota_updated_at           TEXT,
   recent_error_rate          REAL DEFAULT 0,
   rate_limit_risk            REAL DEFAULT 0,
   consecutive_rate_limits    INTEGER DEFAULT 0,
@@ -243,6 +247,19 @@ CREATE TABLE IF NOT EXISTS benchmark_model_scores (
   multilingual           REAL,
   metadata_json          TEXT
 );
+
+-- What the OpenClaw plugin saw per direct-message turn, feedback card and route
+-- call (POST /plugin-events). Never message text. /diagnostics warns when the
+-- latest ones keep failing; rows older than 14 days are pruned on insert.
+CREATE TABLE IF NOT EXISTS plugin_events (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at            TEXT NOT NULL,
+  kind                  TEXT NOT NULL,     -- message | card | route
+  ok                    INTEGER NOT NULL,  -- message captured / card sent / route answered
+  channel               TEXT,
+  detail                TEXT               -- short failure code, e.g. timeout, bridge_http_502
+);
+CREATE INDEX IF NOT EXISTS idx_plugin_events_kind_created ON plugin_events(kind, created_at);
 
 -- Per-model circuit breaker. scope = task type (advisory) or CLI category.
 CREATE TABLE IF NOT EXISTS model_cooldowns (
@@ -281,6 +298,7 @@ CREATE TABLE IF NOT EXISTS cli_proxy_turns (
 );
 CREATE INDEX IF NOT EXISTS idx_cli_turns_created_at ON cli_proxy_turns(created_at);
 CREATE INDEX IF NOT EXISTS idx_cli_turns_target ON cli_proxy_turns(target, created_at);
+CREATE INDEX IF NOT EXISTS idx_cli_turns_session ON cli_proxy_turns(session);
 
 -- Enterprise gateway state. Identities are hashes; prompts and credentials are never stored.
 CREATE TABLE IF NOT EXISTS gateway_task_pins (
@@ -340,6 +358,10 @@ CREATE INDEX IF NOT EXISTS idx_rd_outcome         ON routing_decisions(outcome_s
 
 CREATE INDEX IF NOT EXISTS idx_phl_provider       ON provider_health_log(provider);
 CREATE INDEX IF NOT EXISTS idx_phl_observed_at    ON provider_health_log(observed_at);
+-- Every route looks up each provider's last success, error type and error message.
+CREATE INDEX IF NOT EXISTS idx_phl_provider_time  ON provider_health_log(provider, observed_at);
+CREATE INDEX IF NOT EXISTS idx_phl_failed         ON provider_health_log(provider, observed_at)
+  WHERE error_type IS NOT NULL OR http_status >= 400;
 
 -- ────────────────────────────────────────────────────────────────────────────
 -- Useful views
@@ -395,7 +417,7 @@ SELECT
   AVG(latency_ms) AS avg_latency_ms,
   MAX(observed_at) AS last_observed
 FROM provider_health_log
-WHERE observed_at >= datetime('now', '-48 hours')
+WHERE julianday(observed_at) >= julianday('now', '-48 hours')
 GROUP BY provider
 ORDER BY provider;
 

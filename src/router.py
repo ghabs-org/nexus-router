@@ -16,6 +16,7 @@ import random
 import uuid
 from collections import Counter
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
@@ -26,9 +27,17 @@ except ImportError:
     HAS_YAML = False
 
 from .types import ClassifierOutput, PreSignals, RoutingDecision
+from . import light_turns
+from .complexity import (
+    ComplexitySignal,
+    assess as assess_complexity,
+    raise_one_level,
+    resolve_config as resolve_complexity_config,
+)
+from .escalation import is_correction
 from .health import load_provider_health
 from .scorer import score_models
-from .cooldowns import cooling_models
+from .cooldowns import blocked_models, cooling_models
 from .db import ensure_schema, load_model_stats, load_model_metadata, write_decision
 from .paths import ARTIFACTS_ROOT, REGISTRY_FILE, POLICIES_ROOT
 
@@ -53,16 +62,20 @@ class Router:
         registry_path: Optional[Path] = None,
         routing_path: Optional[Path]  = None,
         persist: bool = True,
+        snapshot: Optional[dict] = None,
     ):
         """
         Args:
             registry_path: Path to normalized models.json (default: auto)
             routing_path:  Path to routing.yaml (default: auto)
             persist:       Whether to write decisions to SQLite (default: True)
+            snapshot:      Frozen state for replays: health, learned_stats, model_metadata,
+                           fitted_weights and now. The database is then never opened.
         """
         self.registry_path = registry_path or REGISTRY_FILE
         self.routing_path  = routing_path or ROUTING_FILE
-        self.persist       = persist
+        self.persist       = persist and snapshot is None
+        self._snapshot     = snapshot
 
         self._registry     = self._load_registry()
         self._routing      = self._load_routing()
@@ -95,6 +108,9 @@ class Router:
         experiment_key: Optional[str] = None,
         dry_run: bool = False,
         available_models: Optional[list] = None,
+        correction: Optional[dict] = None,
+        message_signals: Optional[tuple] = None,
+        a2a_peer: Optional[str] = None,
     ) -> RoutingDecision:
         """
         Route a request to the best available model.
@@ -110,6 +126,11 @@ class Router:
             available_models: Caller catalog — the exact models the caller can run
                            (ids or {id, context_window, vision}); unknown ids are
                            scored from family priors and benchmarks
+            correction:    Correction memory match that set the classifier's task
+                           (correction_memory.Match.explain), recorded in reason/explain
+            message_signals: (ComplexitySignal, is_correction) computed earlier, for
+                           replays that no longer hold the message text
+            a2a_peer:      Name of the A2A agent that sent the message, if one did
 
         Returns:
             RoutingDecision with selected_model, fallbacks, score, reason
@@ -124,6 +145,17 @@ class Router:
             scoring = dict(routing.get("scoring") or {})
             scoring["exploration"] = {**(scoring.get("exploration") or {}), "enabled": False}
             routing = {**routing, "scoring": scoring}
+
+        # The local classifier has no notion of difficulty: it reports its own
+        # confidence as complexity. Opt-in: use the shared signal instead.
+        complexity_cfg = resolve_complexity_config((routing.get("scoring") or {}).get("complexity_signal"))
+        complexity_explain = None
+        if complexity_cfg["enabled"] and (message_text or message_signals):
+            judged_by = correction.get("from_source") if correction else classifier_source
+            signals = message_signals or (assess_complexity(message_text, pre_signals), is_correction(message_text))
+            classifier, complexity_explain = _apply_complexity_signal(classifier, *signals, judged_by, complexity_cfg)
+
+        light_cfg = light_turns.resolve_config((routing.get("scoring") or {}).get("light_turns"))
 
         # 1. Determine effective route mode
         normalized_route_mode = str(route_mode or "auto").strip().lower()
@@ -159,8 +191,9 @@ class Router:
 
         # Load fresh health and learned stats on each call
         # (cheap reads; health file is small, DB lookup is indexed)
-        provider_health = load_provider_health()
-        learned_stats   = load_model_stats()
+        snapshot = self._snapshot
+        provider_health = load_provider_health() if snapshot is None else snapshot["health"]
+        learned_stats   = load_model_stats() if snapshot is None else snapshot["learned_stats"]
 
         # Score all models
         routing_policy = routing if self._use_routing_policy else None
@@ -171,14 +204,20 @@ class Router:
         )
         fitted_weights_bundle, fitted_weights_min_samples = self._load_fitted_weights_bundle(routing)
         # DB metadata (e.g. is_free) overlays the static catalog on every route.
-        live_registry = _overlay_model_metadata(self._registry, load_model_metadata())
+        live_registry = _overlay_model_metadata(
+            self._registry, load_model_metadata() if snapshot is None else snapshot["model_metadata"])
         if available_models:
             live_registry = _caller_catalog(live_registry, available_models)
         allowed = {str(p) for p in allowed_providers or []}
         if allowed:
             live_registry = [m for m in live_registry if m.get("provider") in allowed]
 
-        scored = score_models(
+        quota_awareness_cfg = (routing.get("scoring") or {}).get("quota_awareness") or None
+        # Cooldowns last minutes: a replay compares policies, not one moment's outage.
+        cooling = cooling_models(effective_classifier.task_type) if snapshot is None else set()
+        blocked = blocked_models() if snapshot is None else set()
+        score = partial(
+            score_models,
             classifier=effective_classifier,
             models=live_registry,
             provider_health=provider_health,
@@ -189,8 +228,18 @@ class Router:
             routing_policy=routing_policy,
             route_mode=normalized_route_mode,
             free_only=(free_only or normalized_route_mode == "free"),
-            cooling_models=cooling_models(effective_classifier.task_type),
+            quota_awareness=quota_awareness_cfg,
+            now=None if snapshot is None else snapshot["now"],
+            low_quality_tolerance=complexity_cfg["low_quality_tolerance"] if complexity_explain else 0.0,
         )
+
+        def may_lead(s) -> bool:
+            return not s.excluded and getattr(provider_health.get(s.provider), "allow_primary", True)
+
+        scored = score(cooling_models=cooling | blocked)
+        if blocked and not any(map(may_lead, scored)):
+            # A model that failed hours ago is still a better answer than none.
+            scored = score(cooling_models=cooling)
 
         eligible = [s for s in scored if not s.excluded]
         excluded = [s for s in scored if s.excluded]
@@ -201,14 +250,33 @@ class Router:
                 "Check auth, quota, and model registry."
             )
 
+        primary_eligible = [s for s in eligible if may_lead(s)]
+        if not primary_eligible:
+            raise RuntimeError(
+                f"No eligible primary models for task_type={classifier.task_type!r}. "
+                "Check provider controls, auth, quota, and model registry."
+            )
+
         primary, bandit_mechanisms, bandit_reason = _select_primary_with_bandit(
-            eligible_scores=eligible,
+            eligible_scores=primary_eligible,
             learned_stats=learned_stats,
             route_mode=normalized_route_mode,
             provenance_mode=mode,
             routing_config=routing,
         )
-        ranked_for_fallbacks = [primary] + [s for s in eligible if s.model_id != primary.model_id]
+        lighter = None
+        if (light_cfg["enabled"] and normalized_route_mode in {"auto", "balanced"} and classifier_source != "explicit"
+                and (message_text or message_signals)):
+            turn = message_signals or (assess_complexity(message_text, pre_signals), is_correction(message_text))
+            if light_turns.is_light(light_cfg, effective_classifier.task_type, pre_signals, *turn, a2a_peer=a2a_peer):
+                lighter = light_turns.choose(light_cfg, primary, primary_eligible)
+        light_explain = {"from": primary.model_id, "to": lighter.model_id} if lighter else None
+        primary = lighter or primary
+
+        ranked_for_fallbacks = [primary] + [
+            s for s in eligible
+            if s.model_id != primary.model_id and getattr(provider_health.get(s.provider), "allow_fallback", True)
+        ]
         fallbacks = _build_fallback_chain(ranked_for_fallbacks, primary_provider=primary.provider, limit=5)
 
         mechanisms = list(primary.score_mechanisms or [])
@@ -217,8 +285,27 @@ class Router:
             mechanisms.append("confidence_gate")
 
         reason = _build_reason(primary, classifier, effective_classifier, pre_signals)
+        if primary.quota_explanation:
+            qa = primary.quota_explanation
+            remaining_note = (
+                f", remaining={qa['remaining_ratio']:.0%}"
+                if qa.get("remaining_ratio") is not None
+                else ""
+            )
+            reason.append(
+                f"quota awareness: {primary.provider} status={qa['status']} "
+                f"({qa['reason']}, cost={qa['cost_source']}{remaining_note})"
+            )
+        if correction:
+            reason.append(
+                f"correction memory: {correction['from_task']} -> {correction['task_type']} "
+                f"(similarity {correction['similarity']:.2f}, {correction['support']} earlier feedback)"
+            )
         if bandit_reason:
             reason.append(bandit_reason)
+        if light_explain:
+            mechanisms.append("light_turn")
+            reason.append(f"short, plain message: '{primary.model_id}' instead of '{light_explain['from']}'")
         if confidence_gate_triggered:
             reason.append(
                 f"confidence gate fired (<{confidence_gate_threshold:.2f}); routed as '{effective_classifier.task_type}'"
@@ -260,6 +347,22 @@ class Router:
             decision, ranked_for_fallbacks, excluded, classifier, classifier_source,
             normalized_route_mode, sorted(allowed),
         )
+        if primary.quota_explanation:
+            decision.explain["quota_awareness"] = {
+                "enabled": True,
+                "selected_provider": primary.provider,
+                **primary.quota_explanation,
+            }
+        if complexity_explain:
+            decision.explain["complexity_signal"] = complexity_explain
+            if complexity_explain["applied"]:
+                decision.explain["rules_triggered"].append("complexity_signal")
+        if light_explain:
+            decision.explain["light_turn"] = light_explain
+            decision.explain["rules_triggered"].append("light_turn")
+        if correction:
+            decision.explain["rules_triggered"].append("correction_memory")
+            decision.explain["classifier"]["correction_memory"] = correction
         if available_models:
             decision.explain["rules_triggered"].append("caller_catalog")
         if dry_run:
@@ -324,6 +427,8 @@ class Router:
         min_samples = max(1, int(cfg.get("min_samples_per_task", 40) or 40))
         if not enabled:
             return None, min_samples
+        if self._snapshot is not None:
+            return self._snapshot.get("fitted_weights"), min_samples
 
         artifact_raw = str(cfg.get("artifact_path") or (ARTIFACTS_ROOT / "scorer" / "fitted_weights.active.json"))
         artifact_path = Path(os.path.expanduser(artifact_raw))
@@ -535,6 +640,12 @@ def _build_explain(decision, ranked, excluded, classifier, classifier_source, ro
                     "learned": s.learned, "cost": s.cost, "speed": s.speed,
                 },
                 "contributions": s.component_contributions or {},
+                "benchmark": {
+                    "score": s.benchmark_score,
+                    "dimension": s.benchmark_dimension,
+                    "source": s.benchmark_source,
+                } if s.benchmark_score is not None else None,
+                **({"quota": s.quota_explanation} if s.quota_explanation is not None else {}),
             }
             for s in ranked[:5]
         ],
@@ -593,6 +704,31 @@ def _adapt_classifier_for_light_chat(
     return classifier
 
 
+# Sources whose complexity is not a judgement of the task: the local model maps its
+# confidence onto low/medium/high, and the fallback always says medium.
+UNJUDGED_COMPLEXITY_SOURCES = {"local", "fallback"}
+
+
+def _apply_complexity_signal(
+    classifier: ClassifierOutput,
+    signal: ComplexitySignal,
+    rejected: bool,
+    source: Optional[str],
+    cfg: dict,
+) -> tuple[ClassifierOutput, dict]:
+    """(classifier with the complexity to route on, explanation without message text)."""
+    level, corrected = classifier.complexity, False
+    if source in UNJUDGED_COMPLEXITY_SOURCES:
+        level = signal.level
+    if cfg["escalate_on_correction"] and source != "explicit" and rejected:
+        # Bounded: one level, for this turn only. The next message is judged afresh.
+        signal = raise_one_level(replace(signal, level=level if level in {"low", "medium"} else "high"), "user_correction")
+        level, corrected = signal.level, True
+    explain = {**signal.explain(), "applied": level != classifier.complexity, "from": classifier.complexity,
+               "to": level, "user_correction": corrected}
+    return replace(classifier, complexity=level), explain
+
+
 def _confidence_gate_threshold(routing_policy: Optional[dict]) -> float:
     raw = ((routing_policy or {}).get("scoring", {}) or {}).get("confidence_gate", {}) or {}
     value = raw.get("min_confidence", DEFAULT_CONFIDENCE_GATE_MIN)
@@ -641,6 +777,11 @@ def _select_primary_with_bandit(
 ):
     if not eligible_scores:
         raise RuntimeError("bandit selection called with no eligible scores")
+
+    if "benchmark_priority" in (eligible_scores[0].score_mechanisms or []):
+        # Missing local history is not evidence against a published benchmark.
+        # Auto/shadow must not explore a lower-ranked prior over real evidence.
+        return eligible_scores[0], [], None
 
     cfg = _exploration_config(routing_config)
     if not cfg["enabled"] or len(eligible_scores) <= 1:
@@ -842,8 +983,19 @@ def _build_reason(
         reasons.append(f"large context estimated (~{pre_signals.estimated_tokens:,} tokens)")
 
     # Model selection rationale
+    if "low_complexity_band" in (primary.score_mechanisms or []) and primary.benchmark_score is not None:
+        reasons.append(
+            f"'{primary.model_id}' is close enough to the best task benchmark for a low-complexity turn "
+            f"({primary.benchmark_dimension}={primary.benchmark_score:.4f}); composite score decided"
+        )
+    elif "benchmark_priority" in (primary.score_mechanisms or []) and primary.benchmark_score is not None:
+        reasons.append(
+            f"'{primary.model_id}' leads eligible task benchmarks "
+            f"({primary.benchmark_dimension}={primary.benchmark_score:.4f}, "
+            f"source={primary.benchmark_source}); local history is not required"
+        )
     reasons.append(
-        f"'{primary.model_id}' scored highest "
+        f"'{primary.model_id}' composite score={primary.total_score:.4f} "
         f"(task_fit={primary.task_fit:.2f}, health={primary.health:.2f}, "
         f"pref={primary.preference:.2f}, learned={primary.learned:.2f})"
     )
