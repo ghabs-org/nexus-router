@@ -7,7 +7,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy source and default policies
+# Copy source, default policies and the license
+COPY LICENSE ./
 COPY src/ ./src/
 COPY policies/ ./policies/
 

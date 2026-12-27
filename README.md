@@ -518,3 +518,7 @@ calling models or writing to the router database. See
 `/dashboard` on the router shows traffic, success, cost estimates, provider health and a
 searchable decision history without message text. See
 [definitions, privacy and access](docs/dashboard.md).
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
