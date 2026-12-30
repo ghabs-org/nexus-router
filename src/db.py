@@ -397,10 +397,10 @@ def _ensure_model_metadata_compat(conn: sqlite3.Connection) -> None:
 
 
 class PhoneFeedbackDisabled(ValueError):
-    """The decision ID belongs to an hq_phone turn."""
+    """The decision ID belongs to a private A2A turn."""
 
 
-def write_phone_decision(decision: RoutingDecision, estimated_tokens: int) -> str:
+def write_private_decision(decision: RoutingDecision, estimated_tokens: int, *, phone: bool) -> str:
     """Explicit allowlist so new features and explanations cannot become phone data."""
     decision_id = str(uuid.uuid4())
     conn = _connect()
@@ -408,8 +408,9 @@ def write_phone_decision(decision: RoutingDecision, estimated_tokens: int) -> st
         conn.execute(
             """INSERT INTO routing_decisions
                (id, created_at, selected_model, selected_provider, estimated_tokens, classifier_source)
-               VALUES (?, ?, ?, ?, ?, 'hq_phone')""",
-            (decision_id, _now_iso(), decision.selected_model, decision.selected_provider, estimated_tokens),
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (decision_id, _now_iso(), decision.selected_model, decision.selected_provider, estimated_tokens,
+             "hq_phone" if phone else "unidentified_a2a"),
         )
         conn.commit()
     finally:
@@ -514,7 +515,7 @@ def update_outcome(
 ):
     """
     Record the outcome of a routing decision after the turn completes.
-    Return True for a phone decision so callers skip further observation.
+    Return True for a private A2A decision so callers skip further observation.
     Also updates model_stats: the model that answered gets the turn's result. After a
     fallback the selected model counts as failed. It does not count at all when the
     caller never ran it (``selected_skipped``).
@@ -529,7 +530,7 @@ def update_outcome(
 
         # Late callbacks may carry only the decision ID. Keep them out of learning,
         # provider observations and free-form model/error fields too.
-        if row and row["classifier_source"] == "hq_phone":
+        if row and row["classifier_source"] in ("hq_phone", "unidentified_a2a"):
             def numeric(value):
                 return value if type(value) in (int, float) else None
 
@@ -1207,7 +1208,7 @@ def record_feedback(
             "SELECT classifier_source FROM routing_decisions WHERE id=? LIMIT 1",
             (clean_decision_id,),
         ).fetchone()
-        if linked and linked["classifier_source"] == "hq_phone":
+        if linked and linked["classifier_source"] in ("hq_phone", "unidentified_a2a"):
             raise PhoneFeedbackDisabled("feedback_disabled")
         if not linked:
             raise ValueError("decision_id_not_found")

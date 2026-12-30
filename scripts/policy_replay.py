@@ -93,7 +93,7 @@ def take_snapshot(db_path: Path, registry: Path, days: int, limit: int) -> dict:
             with closing(db._connect()) as conn:
                 rows = [dict(r) for r in conn.execute(
                     "SELECT * FROM routing_decisions WHERE julianday(created_at) >= julianday(?) "
-                    "AND COALESCE(classifier_source, '') <> 'hq_phone' "
+                    "AND COALESCE(classifier_source, '') NOT IN ('hq_phone', 'unidentified_a2a') "
                     "ORDER BY created_at DESC, id LIMIT ?", ((now - timedelta(days=days)).isoformat(), limit))]
         finally:
             db.DB_PATH = original

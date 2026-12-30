@@ -38,8 +38,8 @@ from .escalation import is_correction
 from .health import load_provider_health
 from .scorer import score_models
 from .cooldowns import blocked_models, cooling_models
-from .privacy import is_phone_peer
-from .db import ensure_schema, load_model_stats, load_model_metadata, write_decision, write_phone_decision
+from .privacy import private_a2a, is_phone_peer
+from .db import ensure_schema, load_model_stats, load_model_metadata, write_decision, write_private_decision
 from .paths import ARTIFACTS_ROOT, REGISTRY_FILE, POLICIES_ROOT
 
 ROOT = Path(__file__).parent.parent
@@ -112,6 +112,7 @@ class Router:
         correction: Optional[dict] = None,
         message_signals: Optional[tuple] = None,
         a2a_peer: Optional[str] = None,
+        channel: Optional[str] = None,
     ) -> RoutingDecision:
         """
         Route a request to the best available model.
@@ -380,8 +381,10 @@ class Router:
         should_persist = self.persist and not dry_run and (
             (source_type or 'standalone') != 'compiled-prompt' or shadow_observation
         )
-        if self.persist and not dry_run and is_phone_peer(a2a_peer):
-            decision.decision_id = write_phone_decision(decision, pre_signals.estimated_tokens)
+        if self.persist and not dry_run and private_a2a(a2a_peer, channel):
+            decision.decision_id = write_private_decision(
+                decision, pre_signals.estimated_tokens, phone=is_phone_peer(a2a_peer),
+            )
         elif should_persist:
             ph = provider_health.get(primary.provider)
             if ph is None:

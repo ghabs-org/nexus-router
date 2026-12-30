@@ -41,13 +41,20 @@ def wal(post):
         yield conn
 
 
-@pytest.mark.parametrize("peer", ["hq_phone", "HQ_PHONE", "Hq_Phone"])
-def test_phone(post, tmp_path, monkeypatch, capsys, caplog, wal, peer):
+PRIVATE_SENDERS = [
+    {"a2a_peer": name} for name in ("hq_phone", "HQ_PHONE", "Hq_Phone")
+] + [{"channel": "a2a"}] + [
+    {"channel": "a2a", "a2a_peer": peer} for peer in (None, "", "   ", 42, ["lampo"])
+]
+
+
+@pytest.mark.parametrize("sender", PRIVATE_SENDERS)
+def test_phone(post, tmp_path, monkeypatch, capsys, caplog, wal, sender):
     user, memory, answer, error = markers = [uuid.uuid4().hex for _ in range(4)]
     for name in ("classify_with_model", "classify_with_local_model", "classify_with_jev"):
         monkeypatch.setattr(server, name, lambda *a, **kw: pytest.fail("classifier called"))
     monkeypatch.setattr(server.correction_memory, "lookup", lambda *a: pytest.fail("memory called"))
-    body = dict(a2a_peer=peer, message=user, conversation_context=memory + answer,
+    body = dict(**sender, message=user, conversation_context=memory + answer,
                 messages=[{"role": "tool", "content": memory}, {"role": "assistant", "content": answer}],
                 source_tag=user, classifier={"subtype": memory}, use_llm_classifier=True,
                 nexus_context={"nexus_project": answer}, experiment_key=user)
@@ -108,7 +115,10 @@ def test_phone(post, tmp_path, monkeypatch, capsys, caplog, wal, peer):
 
 @pytest.mark.parametrize("sender", [{"source_tag": "telegram"}, {"source_tag": "watch"},
                                     {"a2a_peer": "other"}, {}, {"a2a_peer": ["hq_phone"]},
-                                    {"a2a_peer": "hq_phone_extra"}, {"a2a_peer": " HQ_PHONE "}])
+                                    {"a2a_peer": "hq_phone_extra"}, {"a2a_peer": " HQ_PHONE "},
+                                    {"channel": "telegram"}, {"channel": "watch"}] + [
+    {"channel": "a2a", "a2a_peer": peer} for peer in ("lampo", "claude_cowork", "codex", "antigravity")
+])
 def test_other_senders(post, sender):
     message = uuid.uuid4().hex * 20
     status, result = post("/route", message=message, classifier={"task_type": "general_chat"}, **sender)
@@ -119,8 +129,8 @@ def test_other_senders(post, sender):
     assert post("/feedback", decision_id=result["decision_id"], verdict="correct")[0] == 200
 
 
-@pytest.mark.parametrize("peer", ["hq_phone", "HQ_PHONE", "Hq_Phone"])
-def test_gateway_rejects_before_classification_or_proxy(monkeypatch, peer):
+@pytest.mark.parametrize("sender", PRIVATE_SENDERS)
+def test_gateway_rejects_before_classification_or_proxy(monkeypatch, sender):
     from email.message import Message
     from types import SimpleNamespace
     from src import gateway
@@ -129,7 +139,7 @@ def test_gateway_rejects_before_classification_or_proxy(monkeypatch, peer):
     handler.authenticate = lambda: True
     handler.server = SimpleNamespace(gateway_config={})
     handler.path = "/v1/messages"
-    raw = json.dumps({"a2a_peer": peer, "messages": [uuid.uuid4().hex]}).encode()
+    raw = json.dumps({**sender, "messages": [uuid.uuid4().hex]}).encode()
     handler.headers = Message()
     handler.headers["Content-Length"] = str(len(raw))
     handler.rfile = io.BytesIO(raw)

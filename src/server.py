@@ -62,7 +62,7 @@ from .health import load_provider_health
 from .http_helpers import asset_response
 from .health_updater import probe_all_providers, observe_turn_outcome
 from . import cooldowns, correction_memory
-from .privacy import is_phone_peer
+from .privacy import private_request
 from .db import PhoneFeedbackDisabled, ensure_schema, update_outcome, load_model_stats, record_feedback, record_plugin_event, set_route_mode_preference, get_route_mode_preference, load_decision_info
 
 
@@ -295,16 +295,17 @@ def _read_body(handler: BaseHTTPRequestHandler) -> dict:
     return json.loads(handler.rfile.read(length))
 
 
-def _phone_route(body: dict) -> dict:
+def _private_route(body: dict) -> dict:
     """Only the structural classifier sees the prompt. Never trust free-form hints."""
     message = body.get("message", "")
     if not isinstance(message, str):
-        raise ValueError("invalid phone message")
+        raise ValueError("invalid private message")
     mode = body.get("route_mode")
     profile = body.get("cost_profile")
     return {
         "message": message,
-        "a2a_peer": "hq_phone",
+        "a2a_peer": body.get("a2a_peer"),
+        "channel": "a2a",
         "mode": "shadow" if body.get("mode") == "shadow" else "route",
         "route_mode": mode if mode in ("auto", "balanced", "fast", "reasoning", "eco", "free", "off") else "auto",
         "cost_profile": profile if profile in ("cheap", "balanced", "premium") else "balanced",
@@ -474,8 +475,8 @@ class RouterHandler(BaseHTTPRequestHandler):
             _json_response(self, 400, {"error": f"invalid_body: {e}"})
             return
 
-        if isinstance(body, dict) and is_phone_peer(body.get("a2a_peer")) and path not in ("/route", "/outcome"):
-            # In particular, never dispatch phone content to a CLI or feedback store.
+        if private_request(body) and path not in ("/route", "/outcome"):
+            # In particular, never dispatch private content to a CLI or feedback store.
             _json_response(self, 403, {"error": "unsupported_phone_endpoint"})
             return
 
@@ -501,10 +502,10 @@ class RouterHandler(BaseHTTPRequestHandler):
             _json_response(self, 404, {"error": "not_found"})
 
     def _handle_route(self, body: dict):
-        phone = isinstance(body, dict) and is_phone_peer(body.get("a2a_peer"))
+        private = private_request(body)
         try:
-            if phone:
-                body = _phone_route(body)
+            if private:
+                body = _private_route(body)
             classifier_budget_ms = body.get("classifier_budget_ms")
             if classifier_budget_ms is not None and (
                 type(classifier_budget_ms) is not int or not 0 <= classifier_budget_ms <= 60_000
@@ -571,7 +572,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             classifier_source = "fallback"
             classifier_debug: dict[str, Any] = {}
 
-            if phone:
+            if private:
                 classifier = heuristic_classify(message, pre_signals) or ClassifierOutput(
                     task_type="general_chat", cost_profile=cost_profile, confidence=0.60,
                 )
@@ -616,7 +617,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             # Jev confidence or any failure returns None -> keep local,
             # then heuristic/LLM next as before.
             _local_conf = getattr(local_result, "confidence", 1.0) if classifier_source == "local" else 1.0
-            if not phone and (classifier is None or _local_conf < float(os.getenv("JEV_LOCAL_FLOOR", "0.6"))):
+            if not private and (classifier is None or _local_conf < float(os.getenv("JEV_LOCAL_FLOOR", "0.6"))):
                 jev_result = _classify_before(
                     classifier_deadline,
                     lambda: classify_with_jev(message, pre_signals, conversation_context=classifier_context),
@@ -712,7 +713,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             # over the classifier until the next retrain learns it.
             correction = None
             if (
-                not phone and classifier_source != "explicit"
+                not private and classifier_source != "explicit"
                 and normalized_route_mode in CORRECTION_MEMORY_ROUTE_MODES
                 and not (pre_signals.has_image or classifier.needs_vision)
             ):
@@ -740,7 +741,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 mode=str(mode).strip() if mode is not None else None,
                 source_type=str(source_type).strip() if source_type is not None else "standalone",
                 source_tag=str(source_tag).strip() if source_tag is not None else None,
-                message_text=None if phone else message,
+                message_text=None if private else message,
                 classifier_source=classifier_source,
                 free_only=free_only,
                 allowed_providers=allowed_providers,
@@ -749,6 +750,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 available_models=available_models,
                 correction=correction,
                 a2a_peer=a2a_peer if isinstance(a2a_peer, str) else None,
+                channel=body.get("channel"),
             )
 
             local_bits = ""
@@ -801,7 +803,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 "classifier_provider": getattr(classifier, "classifier_provider", None),
                 "classifier_model": getattr(classifier, "classifier_model", None),
                 "classifier_debug": classifier_debug,
-                "explain": {} if phone else decision.explain,
+                "explain": {} if private else decision.explain,
                 "policy_id": decision.policy_id,
                 "pre_signals": {
                     "has_image": pre_signals.has_image,
@@ -816,7 +818,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             # No eligible model (e.g. none for the caller's allowed providers) is a
             # conflict the caller can act on, not a server fault.
             no_model = isinstance(e, RuntimeError) and str(e).startswith("No eligible ")
-            if phone:
+            if private:
                 _json_response(self, 409 if no_model else 500, {"error": "phone_route_failed"})
                 return
             if not no_model:
@@ -829,7 +831,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             if not decision_id:
                 _json_response(self, 400, {"error": "decision_id required"})
                 return
-            if is_phone_peer(body.get("a2a_peer")):
+            if private_request(body):
                 body = {key: body[key] for key in (
                     "success", "selected_skipped", "latency_ms", "input_tokens", "output_tokens", "total_tokens",
                 ) if type(body.get(key)) in (bool, int, float)}

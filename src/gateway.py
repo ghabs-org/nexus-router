@@ -12,7 +12,7 @@ from urllib.parse import urlparse, parse_qs
 
 import yaml
 
-from .privacy import is_phone_peer
+from .privacy import private_request
 from . import db, escalation as escalation_signals
 from .cli_adapters import UnsupportedConversion
 from .cli_proxy import BACKGROUND, CliProxy, UsageTap
@@ -306,7 +306,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if len(raw) != length:
                 raise PolicyError("Incomplete request body")
             body = json.loads(raw)
-            if isinstance(body, dict) and is_phone_peer(body.get("a2a_peer")):
+            if private_request(body):
                 raise PolicyError("Unsupported phone endpoint", 403)
             if path in {"/v1/messages", "/v1/responses", "/v1/chat/completions"}:
                 self.server.gateway.handle(self, body, path)

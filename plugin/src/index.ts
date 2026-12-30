@@ -85,6 +85,7 @@ interface LastRouteDecision {
 }
 
 interface PendingOutcome {
+  privatePeer?: PrivatePeer;
   phoneUsage?: { input?: number; output?: number; total?: number };
   runId?: string;
   decisionId: string;
@@ -203,6 +204,20 @@ function a2aPeer(sessionKey?: string): string | undefined {
   return /^agent:[^:]+:a2a:[^:]+:direct:([^:]+)/i.exec(sessionKey ?? "")?.[1]?.toLowerCase();
 }
 
+type PrivatePeer = "hq_phone" | "unidentified";
+
+function privatePeer(ctx: any, event?: any): PrivatePeer | undefined {
+  const key = ctx?.sessionKey ?? event?.sessionKey;
+  const peer = a2aPeer(key);
+  if (peer === "hq_phone") return peer;
+  if (peer?.trim()) return undefined;
+  // Agent hooks use channelId for the conversation in newer OpenClaw releases.
+  // Prefer the channel/provider, then the dispatch event or older hook field.
+  const channel = ctx?.channel ?? ctx?.messageProvider ?? event?.channel ?? ctx?.channelId;
+  if (/^agent:[^:]+:a2a(?::|$)/i.test(key ?? "") || channel === "a2a") return "unidentified";
+  return undefined;
+}
+
 /**
  * Whether a direct-message turn arrived with the user's text, or null when the turn
  * says nothing about it. OpenClaw normally hands the text over in before_dispatch;
@@ -248,6 +263,7 @@ async function routeRequest(
   freeFilter?: boolean,
   experimentKey?: string,
   sessionKey?: string,
+  unidentifiedA2A = false,
 ): Promise<RouteRequestResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -275,7 +291,8 @@ async function routeRequest(
         free_only: freeFilter ?? false,
         // Stable A/B assignment per conversation (router `experiment` config).
         experiment_key: experimentKey || undefined,
-        a2a_peer: a2aPeer(sessionKey),
+        a2a_peer: unidentifiedA2A ? undefined : a2aPeer(sessionKey),
+        channel: unidentifiedA2A ? "a2a" : undefined,
       }),
       signal: controller.signal,
     });
@@ -1804,6 +1821,7 @@ export const __testHelpers = {
   peekPendingOutcome,
   shiftPendingOutcome,
   a2aPeer,
+  privatePeer,
   routerHeaders,
   setRouterToken,
   formatRouteInfo,
@@ -1859,7 +1877,7 @@ export default definePluginEntry({
     });
 
     api.on("before_reset", async (event: any, ctx: any) => {
-      if (a2aPeer(ctx.sessionKey ?? event.sessionKey) === "hq_phone") return;
+      if (privatePeer(ctx, event)) return;
       const sessionKey = ctx.sessionKey;
       clearRecentRoutingState(sessionKey);
       markRecentStartup(sessionKey, `reset:${event.reason ?? "unknown"}`);
@@ -1868,7 +1886,7 @@ export default definePluginEntry({
 
     const handleRouteCommand = async (ctx: any): Promise<any> => {
       // Compare would replay cached text, and command receipts include raw arguments.
-      if (a2aPeer(ctx.sessionKey) === "hq_phone") return { text: "Route commands unavailable for this peer." };
+      if (privatePeer(ctx)) return { text: "Route commands unavailable for this peer." };
       const rawArgs = ctx.args?.trim() ?? "";
       // Native registered commands bypass before_dispatch. Record receipt here
       // as well, at the handler boundary, rather than inferring it from a reply.
@@ -2180,7 +2198,7 @@ export default definePluginEntry({
     }
 
     api.on("before_dispatch", async (event: any, ctx: any) => {
-      if (a2aPeer(ctx.sessionKey ?? event.sessionKey) === "hq_phone") return;
+      if (privatePeer(ctx, event)) return;
       const rawText = (event.body ?? event.content ?? "").trim();
       const sessionKey = ctx.sessionKey ?? event.sessionKey;
       const channel = ctx.channelId ?? event.channel ?? "unknown";
@@ -2233,7 +2251,7 @@ export default definePluginEntry({
     });
 
     api.on("before_prompt_build", async (event: any, ctx: any) => {
-      if (a2aPeer(ctx.sessionKey ?? event.sessionKey) === "hq_phone") return;
+      if (privatePeer(ctx, event)) return;
       const sessionKey = ctx.sessionKey;
       if (!sessionKey) return;
       const context = buildConversationContextFromMessages(Array.isArray(event.messages) ? event.messages : []);
@@ -2265,19 +2283,21 @@ export default definePluginEntry({
       }
 
       // Never enter the capture, dedupe, last-decision or feedback-card paths.
-      const phoneSession = ctx.sessionKey ?? event.sessionKey;
-      if (a2aPeer(phoneSession) === "hq_phone") {
+      const privacy = privatePeer(ctx, event);
+      if (privacy) {
+        const phoneSession = ctx.sessionKey ?? event.sessionKey;
         const { mode, freeFilter } = await resolveRouteModeDetailsFromContext(api, ctx);
         const shadow = mode === "off";
         const { decision } = await routeRequest(
-          routerUrl, prompt, resolveCostProfileForRouteMode(mode, costProfile), timeoutMs, mode,
+          routerUrl, privacy === "unidentified" ? "" : prompt,
+          resolveCostProfileForRouteMode(mode, costProfile), timeoutMs, mode,
           undefined, false, "compiled-prompt", undefined, shadow ? "shadow" : "route",
-          freeFilter, undefined, phoneSession,
+          freeFilter, undefined, phoneSession, privacy === "unidentified",
         );
         if (!decision) return;
         if (ctx.sessionId && decision.decision_id) {
           enqueuePendingOutcome(ctx.sessionId, {
-            runId: ctx.runId, decisionId: decision.decision_id, sessionKey: phoneSession,
+            privatePeer: privacy, runId: ctx.runId, decisionId: decision.decision_id, sessionKey: phoneSession,
             selectedModel: decision.selected_model, selectedProvider: decision.selected_provider,
             shadowMode: shadow,
           });
@@ -2656,7 +2676,7 @@ export default definePluginEntry({
     api.on("llm_output", async (event: any, ctx: any) => {
       const pending = peekPendingOutcome(event.sessionId, event.runId ?? ctx?.runId);
 
-      if (a2aPeer(pending?.sessionKey ?? ctx.sessionKey) === "hq_phone") {
+      if (pending?.privatePeer || privatePeer(ctx, event)) {
         if (pending) {
           const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) ? n : undefined;
           pending.phoneUsage = {
@@ -2687,13 +2707,14 @@ export default definePluginEntry({
     api.on("agent_end", async (rawEvent: any, ctx: any) => {
       const event = normalizeAgentEndEvent(rawEvent);
       const pending = ctx.sessionId ? shiftPendingOutcome(ctx.sessionId, rawEvent?.runId ?? ctx.runId) : undefined;
-      if (a2aPeer(pending?.sessionKey ?? ctx.sessionKey) === "hq_phone") {
+      if (pending?.privatePeer || privatePeer(ctx, event)) {
         if (!pending) return;
         await fetch(`${routerUrl}/outcome`, {
           method: "POST", headers: routerHeaders({ "Content-Type": "application/json" }),
           signal: AbortSignal.timeout(timeoutMs),
           body: JSON.stringify({
-            a2a_peer: "hq_phone", decision_id: pending.decisionId,
+            ...(pending.privatePeer === "unidentified" ? { channel: "a2a" } : { a2a_peer: "hq_phone" }),
+            decision_id: pending.decisionId,
             success: Boolean(event.success), selected_skipped: pending.shadowMode,
             latency_ms: typeof event.durationMs === "number" ? event.durationMs : undefined,
             input_tokens: pending.phoneUsage?.input, output_tokens: pending.phoneUsage?.output,
