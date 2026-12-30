@@ -62,6 +62,7 @@ from .health import load_provider_health
 from .http_helpers import asset_response
 from .health_updater import probe_all_providers, observe_turn_outcome
 from . import cooldowns, correction_memory
+from .privacy import is_phone_peer
 from .db import PhoneFeedbackDisabled, ensure_schema, update_outcome, load_model_stats, record_feedback, record_plugin_event, set_route_mode_preference, get_route_mode_preference, load_decision_info
 
 
@@ -473,7 +474,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             _json_response(self, 400, {"error": f"invalid_body: {e}"})
             return
 
-        if isinstance(body, dict) and body.get("a2a_peer") == "hq_phone" and path not in ("/route", "/outcome"):
+        if isinstance(body, dict) and is_phone_peer(body.get("a2a_peer")) and path not in ("/route", "/outcome"):
             # In particular, never dispatch phone content to a CLI or feedback store.
             _json_response(self, 403, {"error": "unsupported_phone_endpoint"})
             return
@@ -500,7 +501,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             _json_response(self, 404, {"error": "not_found"})
 
     def _handle_route(self, body: dict):
-        phone = isinstance(body, dict) and body.get("a2a_peer") == "hq_phone"
+        phone = isinstance(body, dict) and is_phone_peer(body.get("a2a_peer"))
         try:
             if phone:
                 body = _phone_route(body)
@@ -828,7 +829,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             if not decision_id:
                 _json_response(self, 400, {"error": "decision_id required"})
                 return
-            if body.get("a2a_peer") == "hq_phone":
+            if is_phone_peer(body.get("a2a_peer")):
                 body = {key: body[key] for key in (
                     "success", "selected_skipped", "latency_ms", "input_tokens", "output_tokens", "total_tokens",
                 ) if type(body.get(key)) in (bool, int, float)}

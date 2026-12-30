@@ -31,12 +31,23 @@ def post(monkeypatch, tmp_path):
     return send
 
 
-def test_phone(post, tmp_path, monkeypatch, capsys, caplog):
+@pytest.fixture
+def wal(post):
+    # Keep one connection open so closing the request connection cannot truncate WAL.
+    with closing(sqlite3.connect(db.DB_PATH)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        conn.execute("BEGIN")
+        conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        yield conn
+
+
+@pytest.mark.parametrize("peer", ["hq_phone", "HQ_PHONE", "Hq_Phone"])
+def test_phone(post, tmp_path, monkeypatch, capsys, caplog, wal, peer):
     user, memory, answer, error = markers = [uuid.uuid4().hex for _ in range(4)]
     for name in ("classify_with_model", "classify_with_local_model", "classify_with_jev"):
         monkeypatch.setattr(server, name, lambda *a, **kw: pytest.fail("classifier called"))
     monkeypatch.setattr(server.correction_memory, "lookup", lambda *a: pytest.fail("memory called"))
-    body = dict(a2a_peer="hq_phone", message=user, conversation_context=memory + answer,
+    body = dict(a2a_peer=peer, message=user, conversation_context=memory + answer,
                 messages=[{"role": "tool", "content": memory}, {"role": "assistant", "content": answer}],
                 source_tag=user, classifier={"subtype": memory}, use_llm_classifier=True,
                 nexus_context={"nexus_project": answer}, experiment_key=user)
@@ -68,6 +79,19 @@ def test_phone(post, tmp_path, monkeypatch, capsys, caplog):
         for stamp, model, estimate, tokens, preview, explanation in rows:
             assert stamp and model and estimate and tokens == 49 and preview is explanation is None
         dump = chr(10).join(conn.iterdump())
+    wal.rollback()  # release the pinned snapshot to see the new rows
+    assert wal.execute("SELECT COUNT(*) FROM routing_decisions WHERE message_text IS NULL "
+                       "AND reason IS NULL AND explain_json IS NULL").fetchone()[0] == 2
+    wal_path = db.DB_PATH.with_name(db.DB_PATH.name + "-wal")
+    backup = tmp_path / "next-backup.db"
+    with closing(sqlite3.connect(backup)) as target:
+        wal.backup(target)
+        assert target.execute("SELECT COUNT(*) FROM routing_decisions").fetchone()[0] == 2
+    for path in (db.DB_PATH, wal_path, backup):
+        raw = path.read_bytes()
+        assert raw
+        for marker in markers:
+            assert raw.count(marker.encode()) == 0
     assert not db.load_labeled_feedback()
     export = training.export(str(tmp_path / "training.jsonl"), split_dir=tmp_path)
     assert export["rows_scanned"] == 0
@@ -84,7 +108,7 @@ def test_phone(post, tmp_path, monkeypatch, capsys, caplog):
 
 @pytest.mark.parametrize("sender", [{"source_tag": "telegram"}, {"source_tag": "watch"},
                                     {"a2a_peer": "other"}, {}, {"a2a_peer": ["hq_phone"]},
-                                    {"a2a_peer": "hq_phone_extra"}])
+                                    {"a2a_peer": "hq_phone_extra"}, {"a2a_peer": " HQ_PHONE "}])
 def test_other_senders(post, sender):
     message = uuid.uuid4().hex * 20
     status, result = post("/route", message=message, classifier={"task_type": "general_chat"}, **sender)
@@ -95,7 +119,8 @@ def test_other_senders(post, sender):
     assert post("/feedback", decision_id=result["decision_id"], verdict="correct")[0] == 200
 
 
-def test_gateway_rejects_before_classification_or_proxy(monkeypatch):
+@pytest.mark.parametrize("peer", ["hq_phone", "HQ_PHONE", "Hq_Phone"])
+def test_gateway_rejects_before_classification_or_proxy(monkeypatch, peer):
     from email.message import Message
     from types import SimpleNamespace
     from src import gateway
@@ -104,7 +129,7 @@ def test_gateway_rejects_before_classification_or_proxy(monkeypatch):
     handler.authenticate = lambda: True
     handler.server = SimpleNamespace(gateway_config={})
     handler.path = "/v1/messages"
-    raw = json.dumps({"a2a_peer": "hq_phone", "messages": [uuid.uuid4().hex]}).encode()
+    raw = json.dumps({"a2a_peer": peer, "messages": [uuid.uuid4().hex]}).encode()
     handler.headers = Message()
     handler.headers["Content-Length"] = str(len(raw))
     handler.rfile = io.BytesIO(raw)

@@ -160,7 +160,7 @@ does not establish that TCP binding or a live CLI attachment works.
 OpenClaw extracts the lowercased peer segment of
 `agent:<agent>:a2a:<account>:direct:<peer>[:...]`. The plugin sends the exact
 JSON field `"a2a_peer": "hq_phone"` on normal and shadow `POST /route` requests
-and on `/outcome`. This is a trusted caller assertion, not authentication.
+and on `/outcome`. The server compares this string without regard to case and does not trim whitespace. This is a trusted caller assertion, not authentication.
 Missing, malformed, ambiguous or different peer values follow existing behavior,
 including possible storage of the first 512 characters. The router never guesses
 from message content, tags or conversation keys.
