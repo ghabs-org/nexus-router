@@ -2299,10 +2299,10 @@ export default definePluginEntry({
           enqueuePendingOutcome(ctx.sessionId, {
             privatePeer: privacy, runId: ctx.runId, decisionId: decision.decision_id, sessionKey: phoneSession,
             selectedModel: decision.selected_model, selectedProvider: decision.selected_provider,
-            shadowMode: shadow,
+            shadowMode: true, // Private picks are advisory only, even in active modes.
           });
         }
-        return shadow ? undefined : splitSelectedModelRef(decision.selected_model);
+        return;
       }
 
       const sessionForCommandGuard = String(ctx?.sessionKey ?? "");

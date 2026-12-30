@@ -66,7 +66,7 @@ test("private A2A routes and shadows with identity, no cached compare, card, run
     { channelId: "a2a" },
     { sessionKey: "agent:main:a2a:default:direct::week" },
     { sessionKey: "agent:main:a2a:default:direct:   :week" },
-  ]) for (const mode of ["auto", "off"] as const) {
+  ]) for (const mode of ["auto", "balanced", "fast", "reasoning", "eco", "free", "off"] as const) {
     requestedMode = mode;
     const identified = identity.sessionKey?.includes("hq_phone");
     __testHelpers.resetInMemoryRoutingState();
@@ -77,7 +77,7 @@ test("private A2A routes and shadows with identity, no cached compare, card, run
     await hooks.before_prompt_build({ messages }, ctx);
     assert.equal(__testHelpers.takeRecentConversationContext(ctx.sessionKey), null);
     const pick = await hooks.before_model_resolve({ prompt: user }, ctx);
-    assert.equal(pick?.modelOverride, mode === "auto" ? "model" : undefined);
+    assert.equal(pick, undefined);
     await hooks.llm_output({ sessionId: ctx.sessionId, text: answer, usage: { total: 37 } }, ctx);
     assert.equal(JSON.stringify(__testHelpers.peekPendingOutcome(ctx.sessionId)).includes(user), false);
     await hooks.agent_end({ messages, error, success: false }, ctx);
@@ -86,13 +86,15 @@ test("private A2A routes and shadows with identity, no cached compare, card, run
     assert.equal(routes.length, 1);
     assert.equal(routes[0].body.a2a_peer, identified ? "hq_phone" : undefined);
     if (!identified) assert.equal(routes[0].body.channel, "a2a");
-    assert.equal(routes[0].body.mode, mode === "auto" ? "route" : "shadow");
+    assert.equal(routes[0].body.mode, mode === "off" ? "shadow" : "route");
     assert.equal(routes[0].body.message, identified ? user : "");
     delete routes[0].body.message;
     const outcome = calls.find(c => c.url.endsWith("/outcome")).body;
     assert.equal(outcome.a2a_peer, identified ? "hq_phone" : undefined);
     if (!identified) assert.equal(outcome.channel, "a2a");
     assert.equal(outcome.total_tokens, 37);
+    assert.equal(outcome.selected_skipped, true);
+    assert.equal(__testHelpers.peekPendingOutcome(ctx.sessionId), undefined);
     for (const marker of markers) assert.ok(!JSON.stringify([calls, lines, logs]).includes(marker));
     calls.length = 0;
   }
@@ -116,7 +118,10 @@ test("ordinary turns still route captured text with the original peer field", as
   t.mock.method(globalThis, "fetch", async (url: string, init: any) => {
     if (url.endsWith("/route")) {
       requests.push(JSON.parse(init.body));
-      return new Response(null, { status: 503 });
+      return Response.json({
+        selected_model: "example/model", selected_provider: "example",
+        task_type: "general_chat", confidence: 0.99, score: 0.9, reason: [], fallbacks: [],
+      });
     }
     return Response.json({});
   });
@@ -125,18 +130,21 @@ test("ordinary turns still route captured text with the original peer field", as
     on(name: string, fn: any) { hooks[name] = fn; },
     registerCommand() {}, registerInteractiveHandler() {},
   });
-  for (const sender of ["telegram", "watch", "lampo", "claude_cowork", "codex", "antigravity"]) {
+  for (const sender of ["telegram", "watch", "unmarked", "lampo", "claude_cowork", "codex", "antigravity"]) {
     __testHelpers.resetInMemoryRoutingState();
-    const peer = ["telegram", "watch"].includes(sender) ? undefined : sender;
+    const peer = ["telegram", "watch", "unmarked"].includes(sender) ? undefined : sender;
     const channel = peer ? "a2a" : sender;
     const sessionKey = peer ? `agent:main:a2a:default:direct:${peer}:ctx` : `agent:main:${sender}:direct:42`;
-    const ctx = { channel, channelId: channel, sessionKey, sessionId: sender, trigger: "user" };
+    const ctx = sender === "unmarked"
+      ? { sessionId: sender, trigger: "user" }
+      : { channel, channelId: channel, sessionKey, sessionId: sender, trigger: "user" };
     const body = crypto.randomUUID();
     await hooks.before_dispatch({ body }, ctx);
-    await hooks.before_model_resolve({ prompt: "compiled fallback" }, ctx);
+    const pick = await hooks.before_model_resolve({ prompt: "compiled fallback" }, ctx);
+    assert.deepEqual(pick, { providerOverride: "example", modelOverride: "model" });
     assert.equal(requests.length, 1);
     const route = requests.pop();
-    assert.equal(route.message, body);
+    assert.equal(route.message, sender === "unmarked" ? "compiled fallback" : body);
     assert.equal(route.a2a_peer, peer);
     assert.equal(route.channel, undefined);
   }
