@@ -305,6 +305,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if len(raw) != length:
                 raise PolicyError("Incomplete request body")
             body = json.loads(raw)
+            if isinstance(body, dict) and body.get("a2a_peer") == "hq_phone":
+                raise PolicyError("Unsupported phone endpoint", 403)
             if path in {"/v1/messages", "/v1/responses", "/v1/chat/completions"}:
                 self.server.gateway.handle(self, body, path)
             elif path == "/v1/nexus/feedback":

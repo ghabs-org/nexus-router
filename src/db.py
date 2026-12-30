@@ -396,6 +396,27 @@ def _ensure_model_metadata_compat(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '6')")
 
 
+class PhoneFeedbackDisabled(ValueError):
+    """The decision ID belongs to an hq_phone turn."""
+
+
+def write_phone_decision(decision: RoutingDecision, estimated_tokens: int) -> str:
+    """Explicit allowlist so new features and explanations cannot become phone data."""
+    decision_id = str(uuid.uuid4())
+    conn = _connect()
+    try:
+        conn.execute(
+            """INSERT INTO routing_decisions
+               (id, created_at, selected_model, selected_provider, estimated_tokens, classifier_source)
+               VALUES (?, ?, ?, ?, ?, 'hq_phone')""",
+            (decision_id, _now_iso(), decision.selected_model, decision.selected_provider, estimated_tokens),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return decision_id
+
+
 def write_decision(
     decision: RoutingDecision,
     classifier: ClassifierOutput,
@@ -493,6 +514,7 @@ def update_outcome(
 ):
     """
     Record the outcome of a routing decision after the turn completes.
+    Return True for a phone decision so callers skip further observation.
     Also updates model_stats: the model that answered gets the turn's result. After a
     fallback the selected model counts as failed. It does not count at all when the
     caller never ran it (``selected_skipped``).
@@ -500,9 +522,28 @@ def update_outcome(
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT selected_model, selected_provider, task_type, routing_score, selected_cost_score FROM routing_decisions WHERE id=?",
+            "SELECT selected_model, selected_provider, task_type, routing_score, selected_cost_score, classifier_source "
+            "FROM routing_decisions WHERE id=?",
             (decision_id,),
         ).fetchone()
+
+        # Late callbacks may carry only the decision ID. Keep them out of learning,
+        # provider observations and free-form model/error fields too.
+        if row and row["classifier_source"] == "hq_phone":
+            def numeric(value):
+                return value if type(value) in (int, float) else None
+
+            inputs, outputs = numeric(input_tokens), numeric(output_tokens)
+            total = numeric(total_tokens)
+            if total is None and (inputs is not None or outputs is not None):
+                total = (inputs or 0) + (outputs or 0)
+            conn.execute(
+                """UPDATE routing_decisions SET outcome_success=?, latency_ms=?,
+                   input_tokens=?, output_tokens=?, total_tokens=? WHERE id=?""",
+                (int(bool(success)), numeric(latency_ms), inputs, outputs, total, decision_id),
+            )
+            conn.commit()
+            return True
 
         total_tokens_value = total_tokens
         if total_tokens_value is None and (input_tokens is not None or output_tokens is not None):
@@ -1163,9 +1204,11 @@ def record_feedback(
     conn = _connect()
     try:
         linked = conn.execute(
-            "SELECT 1 FROM routing_decisions WHERE id=? LIMIT 1",
+            "SELECT classifier_source FROM routing_decisions WHERE id=? LIMIT 1",
             (clean_decision_id,),
         ).fetchone()
+        if linked and linked["classifier_source"] == "hq_phone":
+            raise PhoneFeedbackDisabled("feedback_disabled")
         if not linked:
             raise ValueError("decision_id_not_found")
 

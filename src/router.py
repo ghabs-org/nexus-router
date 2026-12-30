@@ -38,7 +38,7 @@ from .escalation import is_correction
 from .health import load_provider_health
 from .scorer import score_models
 from .cooldowns import blocked_models, cooling_models
-from .db import ensure_schema, load_model_stats, load_model_metadata, write_decision
+from .db import ensure_schema, load_model_stats, load_model_metadata, write_decision, write_phone_decision
 from .paths import ARTIFACTS_ROOT, REGISTRY_FILE, POLICIES_ROOT
 
 ROOT = Path(__file__).parent.parent
@@ -379,7 +379,9 @@ class Router:
         should_persist = self.persist and not dry_run and (
             (source_type or 'standalone') != 'compiled-prompt' or shadow_observation
         )
-        if should_persist:
+        if self.persist and not dry_run and a2a_peer == "hq_phone":
+            decision.decision_id = write_phone_decision(decision, pre_signals.estimated_tokens)
+        elif should_persist:
             ph = provider_health.get(primary.provider)
             if ph is None:
                 from .types import ProviderHealth

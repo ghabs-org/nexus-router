@@ -155,12 +155,44 @@ Where TCP listeners are prohibited, `NEXUS_TEST_SOCKETPAIR=1 python -m pytest -q
 uses connected Unix sockets with real HTTP serialization and handlers. This mode
 does not establish that TCP binding or a live CLI attachment works.
 
+## Private A2A routing for `hq_phone`
+
+OpenClaw extracts the lowercased peer segment of
+`agent:<agent>:a2a:<account>:direct:<peer>[:...]`. The plugin sends the exact
+JSON field `"a2a_peer": "hq_phone"` on normal and shadow `POST /route` requests
+and on `/outcome`. This is a trusted caller assertion, not authentication.
+Missing, malformed, ambiguous or different peer values follow existing behavior,
+including possible storage of the first 512 characters. The router never guesses
+from message content, tags or conversation keys.
+
+For this peer the plugin forwards the current prompt transiently without caching
+it or previous messages. It skips command receipts, comparison/replay, feedback
+cards, text deduplication and runtime error storage. Route commands are disabled.
+Off mode observes a shadow decision without applying it. The router uses structural
+signals and the general-chat fallback. It skips external and learned classifiers,
+correction lookup, caller classifier hints, custom catalogs and experiment keys.
+The response has an empty `explain` object. Dry runs write no decision.
+
+SQLite stores a random decision ID, time, selected model and provider, estimated
+tokens and a fixed `classifier_source` marker. Outcomes can add success, latency
+and token counts. The marker also protects callbacks containing only the ID.
+Phone decisions skip model learning and policy replay. Feedback is rejected.
+Other tagged POST endpoints, including CLI and standalone gateway requests,
+return 403 before forwarding. These rules cover Nexus Router and its plugin.
+OpenClaw transcripts, upstream model services and existing backups have separate
+retention policies.
+
+Keep the peer disabled during upgrades and rollback. Install the matching server
+and compiled plugin together and restart both before enabling the peer. An old
+plugin can send untagged shadow or compare requests. An old router can retain
+even tagged prompts. No database migration or historical deletion is performed.
+
 ## Explainability, diagnostics, cooldowns, experiments (advisory `/route`)
 
 - **`/route` inputs:** `allowed_providers` (only score these providers; 409 when none
   is eligible) and `experiment_key` (stable A/B assignment; the plugin sends its
   conversation key).
-- **`explain`** in every `/route` response and in `routing_decisions.explain_json`:
+- **`explain`** for non-phone traffic in every `/route` response and in `routing_decisions.explain_json`:
   rules triggered, classifier (source, task, effective task, confidence), top-5
   model scores with components/contributions, exclusion counts, policy id.
 - **`GET /route-info?id=<decision_id>`:** stored decision + explain + outcome + tokens

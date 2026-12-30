@@ -1597,12 +1597,17 @@ export default definePluginEntry({
             markRecentStartup(event.sessionKey ?? ctx.sessionKey, event.resumedFrom ? "resume" : "session-start");
         });
         api.on("before_reset", async (event, ctx) => {
+            if (a2aPeer(ctx.sessionKey ?? event.sessionKey) === "hq_phone")
+                return;
             const sessionKey = ctx.sessionKey;
             clearRecentRoutingState(sessionKey);
             markRecentStartup(sessionKey, `reset:${event.reason ?? "unknown"}`);
             await debugLog(`[route-reset] session=${sessionKey ?? "unknown"} cleared-ephemeral-state reason=${event.reason ?? "unknown"}`);
         });
         const handleRouteCommand = async (ctx) => {
+            // Compare would replay cached text, and command receipts include raw arguments.
+            if (a2aPeer(ctx.sessionKey) === "hq_phone")
+                return { text: "Route commands unavailable for this peer." };
             const rawArgs = ctx.args?.trim() ?? "";
             // Native registered commands bypass before_dispatch. Record receipt here
             // as well, at the handler boundary, rather than inferring it from a reply.
@@ -1898,6 +1903,8 @@ export default definePluginEntry({
             void debugLog(`[feedback-handler] failed to register: ${e?.message ?? String(e)}`);
         }
         api.on("before_dispatch", async (event, ctx) => {
+            if (a2aPeer(ctx.sessionKey ?? event.sessionKey) === "hq_phone")
+                return;
             const rawText = (event.body ?? event.content ?? "").trim();
             const sessionKey = ctx.sessionKey ?? event.sessionKey;
             const channel = ctx.channelId ?? event.channel ?? "unknown";
@@ -1943,6 +1950,8 @@ export default definePluginEntry({
             return;
         });
         api.on("before_prompt_build", async (event, ctx) => {
+            if (a2aPeer(ctx.sessionKey ?? event.sessionKey) === "hq_phone")
+                return;
             const sessionKey = ctx.sessionKey;
             if (!sessionKey)
                 return;
@@ -1969,6 +1978,23 @@ export default definePluginEntry({
             // Without this guard, codex exec triggers before_model_resolve → recursion loop.
             if (CLASSIFIER_SENTINELS.every((m) => normalizedPrompt.includes(m))) {
                 return;
+            }
+            // Never enter the capture, dedupe, last-decision or feedback-card paths.
+            const phoneSession = ctx.sessionKey ?? event.sessionKey;
+            if (a2aPeer(phoneSession) === "hq_phone") {
+                const { mode, freeFilter } = await resolveRouteModeDetailsFromContext(api, ctx);
+                const shadow = mode === "off";
+                const { decision } = await routeRequest(routerUrl, prompt, resolveCostProfileForRouteMode(mode, costProfile), timeoutMs, mode, undefined, false, "compiled-prompt", undefined, shadow ? "shadow" : "route", freeFilter, undefined, phoneSession);
+                if (!decision)
+                    return;
+                if (ctx.sessionId && decision.decision_id) {
+                    enqueuePendingOutcome(ctx.sessionId, {
+                        runId: ctx.runId, decisionId: decision.decision_id, sessionKey: phoneSession,
+                        selectedModel: decision.selected_model, selectedProvider: decision.selected_provider,
+                        shadowMode: shadow,
+                    });
+                }
+                return shadow ? undefined : splitSelectedModelRef(decision.selected_model);
             }
             const sessionForCommandGuard = String(ctx?.sessionKey ?? "");
             if (sessionForCommandGuard) {
@@ -2295,6 +2321,15 @@ export default definePluginEntry({
         });
         api.on("llm_output", async (event, ctx) => {
             const pending = peekPendingOutcome(event.sessionId, event.runId ?? ctx?.runId);
+            if (a2aPeer(pending?.sessionKey ?? ctx.sessionKey) === "hq_phone") {
+                if (pending) {
+                    const count = (n) => typeof n === "number" && Number.isSafeInteger(n) ? n : undefined;
+                    pending.phoneUsage = {
+                        input: count(event.usage?.input), output: count(event.usage?.output), total: count(event.usage?.total),
+                    };
+                }
+                return;
+            }
             const byDecisionId = pending?.decisionId
                 ? recentLastDecisionByDecisionId.get(pending.decisionId)
                 : undefined;
@@ -2315,6 +2350,22 @@ export default definePluginEntry({
         api.on("agent_end", async (rawEvent, ctx) => {
             const event = normalizeAgentEndEvent(rawEvent);
             const pending = ctx.sessionId ? shiftPendingOutcome(ctx.sessionId, rawEvent?.runId ?? ctx.runId) : undefined;
+            if (a2aPeer(pending?.sessionKey ?? ctx.sessionKey) === "hq_phone") {
+                if (!pending)
+                    return;
+                await fetch(`${routerUrl}/outcome`, {
+                    method: "POST", headers: routerHeaders({ "Content-Type": "application/json" }),
+                    signal: AbortSignal.timeout(timeoutMs),
+                    body: JSON.stringify({
+                        a2a_peer: "hq_phone", decision_id: pending.decisionId,
+                        success: Boolean(event.success), selected_skipped: pending.shadowMode,
+                        latency_ms: typeof event.durationMs === "number" ? event.durationMs : undefined,
+                        input_tokens: pending.phoneUsage?.input, output_tokens: pending.phoneUsage?.output,
+                        total_tokens: pending.phoneUsage?.total,
+                    }),
+                }).catch(() => undefined);
+                return;
+            }
             await debugLog(`[hook-agent-end] sessionId=${String(ctx?.sessionId ?? "none")} pending=${pending ? pending.decisionId : "none"}`);
             if (!pending)
                 return;

@@ -62,7 +62,7 @@ from .health import load_provider_health
 from .http_helpers import asset_response
 from .health_updater import probe_all_providers, observe_turn_outcome
 from . import cooldowns, correction_memory
-from .db import ensure_schema, update_outcome, load_model_stats, record_feedback, record_plugin_event, set_route_mode_preference, get_route_mode_preference, load_decision_info
+from .db import PhoneFeedbackDisabled, ensure_schema, update_outcome, load_model_stats, record_feedback, record_plugin_event, set_route_mode_preference, get_route_mode_preference, load_decision_info
 
 
 _ClassifierResult = TypeVar("_ClassifierResult")
@@ -294,6 +294,26 @@ def _read_body(handler: BaseHTTPRequestHandler) -> dict:
     return json.loads(handler.rfile.read(length))
 
 
+def _phone_route(body: dict) -> dict:
+    """Only the structural classifier sees the prompt. Never trust free-form hints."""
+    message = body.get("message", "")
+    if not isinstance(message, str):
+        raise ValueError("invalid phone message")
+    mode = body.get("route_mode")
+    profile = body.get("cost_profile")
+    return {
+        "message": message,
+        "a2a_peer": "hq_phone",
+        "mode": "shadow" if body.get("mode") == "shadow" else "route",
+        "route_mode": mode if mode in ("auto", "balanced", "fast", "reasoning", "eco", "free", "off") else "auto",
+        "cost_profile": profile if profile in ("cheap", "balanced", "premium") else "balanced",
+        "has_image": body.get("has_image") is True,
+        "free_only": body.get("free_only") is True,
+        "dry_run": body.get("dry_run") is True,
+        "allowed_providers": body.get("allowed_providers"),
+    }
+
+
 class RouterHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
@@ -453,6 +473,11 @@ class RouterHandler(BaseHTTPRequestHandler):
             _json_response(self, 400, {"error": f"invalid_body: {e}"})
             return
 
+        if isinstance(body, dict) and body.get("a2a_peer") == "hq_phone" and path not in ("/route", "/outcome"):
+            # In particular, never dispatch phone content to a CLI or feedback store.
+            _json_response(self, 403, {"error": "unsupported_phone_endpoint"})
+            return
+
         if path in {"/v1/messages", "/v1/chat/completions", "/v1/responses"}:
             _get_cli_proxy().handle(self, body, path)
         elif path == "/v1/messages/count_tokens":
@@ -475,7 +500,10 @@ class RouterHandler(BaseHTTPRequestHandler):
             _json_response(self, 404, {"error": "not_found"})
 
     def _handle_route(self, body: dict):
+        phone = isinstance(body, dict) and body.get("a2a_peer") == "hq_phone"
         try:
+            if phone:
+                body = _phone_route(body)
             classifier_budget_ms = body.get("classifier_budget_ms")
             if classifier_budget_ms is not None and (
                 type(classifier_budget_ms) is not int or not 0 <= classifier_budget_ms <= 60_000
@@ -542,7 +570,12 @@ class RouterHandler(BaseHTTPRequestHandler):
             classifier_source = "fallback"
             classifier_debug: dict[str, Any] = {}
 
-            if raw_cls:
+            if phone:
+                classifier = heuristic_classify(message, pre_signals) or ClassifierOutput(
+                    task_type="general_chat", cost_profile=cost_profile, confidence=0.60,
+                )
+                classifier_source = "heuristic"
+            elif raw_cls:
                 classifier = ClassifierOutput(
                     task_type=raw_cls.get("task_type", "general_chat"),
                     subtype=raw_cls.get("subtype"),
@@ -582,7 +615,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             # Jev confidence or any failure returns None -> keep local,
             # then heuristic/LLM next as before.
             _local_conf = getattr(local_result, "confidence", 1.0) if classifier_source == "local" else 1.0
-            if classifier is None or _local_conf < float(os.getenv("JEV_LOCAL_FLOOR", "0.6")):
+            if not phone and (classifier is None or _local_conf < float(os.getenv("JEV_LOCAL_FLOOR", "0.6"))):
                 jev_result = _classify_before(
                     classifier_deadline,
                     lambda: classify_with_jev(message, pre_signals, conversation_context=classifier_context),
@@ -678,7 +711,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             # over the classifier until the next retrain learns it.
             correction = None
             if (
-                classifier_source != "explicit"
+                not phone and classifier_source != "explicit"
                 and normalized_route_mode in CORRECTION_MEMORY_ROUTE_MODES
                 and not (pre_signals.has_image or classifier.needs_vision)
             ):
@@ -706,7 +739,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 mode=str(mode).strip() if mode is not None else None,
                 source_type=str(source_type).strip() if source_type is not None else "standalone",
                 source_tag=str(source_tag).strip() if source_tag is not None else None,
-                message_text=message,
+                message_text=None if phone else message,
                 classifier_source=classifier_source,
                 free_only=free_only,
                 allowed_providers=allowed_providers,
@@ -767,7 +800,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 "classifier_provider": getattr(classifier, "classifier_provider", None),
                 "classifier_model": getattr(classifier, "classifier_model", None),
                 "classifier_debug": classifier_debug,
-                "explain": decision.explain,
+                "explain": {} if phone else decision.explain,
                 "policy_id": decision.policy_id,
                 "pre_signals": {
                     "has_image": pre_signals.has_image,
@@ -782,6 +815,9 @@ class RouterHandler(BaseHTTPRequestHandler):
             # No eligible model (e.g. none for the caller's allowed providers) is a
             # conflict the caller can act on, not a server fault.
             no_model = isinstance(e, RuntimeError) and str(e).startswith("No eligible ")
+            if phone:
+                _json_response(self, 409 if no_model else 500, {"error": "phone_route_failed"})
+                return
             if not no_model:
                 traceback.print_exc()
             _json_response(self, 409 if no_model else 500, {"error": str(e)})
@@ -792,9 +828,13 @@ class RouterHandler(BaseHTTPRequestHandler):
             if not decision_id:
                 _json_response(self, 400, {"error": "decision_id required"})
                 return
+            if body.get("a2a_peer") == "hq_phone":
+                body = {key: body[key] for key in (
+                    "success", "selected_skipped", "latency_ms", "input_tokens", "output_tokens", "total_tokens",
+                ) if type(body.get(key)) in (bool, int, float)}
             skipped = body.get("selected_skipped") is True
 
-            update_outcome(
+            private_outcome = update_outcome(
                 decision_id=decision_id,
                 success=bool(body.get("success", True)),
                 latency_ms=body.get("latency_ms"),
@@ -807,6 +847,9 @@ class RouterHandler(BaseHTTPRequestHandler):
                 output_tokens=body.get("output_tokens"),
                 total_tokens=body.get("total_tokens"),
             )
+            if private_outcome:
+                _json_response(self, 200, {"ok": True})
+                return
             try:
                 _observe_model_outcome(decision_id, bool(body.get("success", True)), skipped)
             except Exception as exc:  # advisory accounting must not fail the outcome
@@ -903,6 +946,8 @@ class RouterHandler(BaseHTTPRequestHandler):
             )
             correction_memory.invalidate()
             _json_response(self, 200, {"ok": True, "feedback_id": feedback_id})
+        except PhoneFeedbackDisabled:
+            _json_response(self, 403, {"error": "feedback_disabled"})
         except Exception as e:
             _json_response(self, 500, {"error": str(e)})
 
